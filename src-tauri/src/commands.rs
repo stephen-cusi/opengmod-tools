@@ -23,15 +23,17 @@ use opengmod_core::platform::{FileLinkOps, ProcessLauncher, ProcessSpec};
 use opengmod_core::vdf::{read_mount_cfg, write_mount_cfg};
 use opengmod_core::atomic_write;
 use opengmod_steam::{
-    AuthState as SteamAuthState, DownloadStatus as SteamDownloadStatus, DownloadTask as SteamDownloadTask,
-    IpcConfig, ServerQueryFilter as SteamServerQueryFilter, SteamError, SteamGuardKind,
-    SteamLogEntry, PROFILE_VDF_FILENAME, VAC_SUPPORTED, VAC_UNSUPPORTED_REASON,
+    default_ipc_discovery_path, redact_proxy_url, AuthState as SteamAuthState,
+    DownloadStatus as SteamDownloadStatus, DownloadTask as SteamDownloadTask, ProxyConfig,
+    ProxyMode, ProxyTestResult, ServerQueryFilter as SteamServerQueryFilter, SteamError,
+    SteamGuardKind, SteamLogEntry, UiFocusRequest, WorkshopBrowseQuery, WorkshopBrowseSort,
+    DEFAULT_CONNECTIVITY_TEST_URL, PROFILE_VDF_FILENAME, VAC_SUPPORTED, VAC_UNSUPPORTED_REASON,
 };
 use serde::{Deserialize, Serialize};
-use tauri::State;
+use tauri::{AppHandle, Emitter, Manager, State};
 
-use crate::platform_win::{open_local_path, WinProcessLauncher};
-use crate::{AppState, TrackedGame};
+use crate::platform_win::{self, open_local_path, WinProcessLauncher};
+use crate::{ensure_ipc_running, AppState, TrackedGame};
 
 // ---------------------------------------------------------------------------
 // Frontend DTO definitions (matching src/types/models.ts exactly)
@@ -54,8 +56,10 @@ pub struct UiLaunchProfile {
     pub branch: String,
     pub windowed: bool,
     pub noborder: bool,
-    pub width: u32,
-    pub height: u32,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
     pub novid: bool,
     pub console: bool,
     pub condebug: bool,
@@ -74,16 +78,16 @@ impl Default for UiLaunchProfile {
     fn default() -> Self {
         Self {
             id: "default".to_string(),
-            name: "默认启动配置".to_string(),
-            branch: "dev".to_string(),
-            windowed: true,
+            name: "默认启动（无参数）".to_string(),
+            branch: String::new(),
+            windowed: false,
             noborder: false,
-            width: 1280,
-            height: 720,
-            novid: true,
-            console: true,
-            condebug: true,
-            nocrashdialog: true,
+            width: None,
+            height: None,
+            novid: false,
+            console: false,
+            condebug: false,
+            nocrashdialog: false,
             nosteam: false,
             insecure: false,
             nomouse: false,
@@ -109,8 +113,8 @@ impl UiLaunchProfile {
             branch: self.branch.clone(),
             windowed: self.windowed,
             noborder: self.noborder,
-            width: (self.width > 0).then_some(self.width),
-            height: (self.height > 0).then_some(self.height),
+            width: self.width.filter(|&w| w > 0),
+            height: self.height.filter(|&h| h > 0),
             novid: self.novid,
             console: self.console,
             condebug: self.condebug,
@@ -127,6 +131,10 @@ impl UiLaunchProfile {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UiAppConfig {
     pub active_instance_id: String,
@@ -136,7 +144,26 @@ pub struct UiAppConfig {
     pub steam_install_path: Option<String>,
     pub theme: String,
     pub developer_mode: bool,
-    pub auto_start_ipc: bool,
+    #[serde(default = "default_true", alias = "auto_start_ipc")]
+    pub ipc_auto_start: bool,
+    #[serde(default = "default_true")]
+    pub close_to_tray: bool,
+    #[serde(default)]
+    pub start_minimized: bool,
+    #[serde(default)]
+    pub auto_start_on_boot: bool,
+    #[serde(default = "default_true")]
+    pub auto_focus_on_request: bool,
+    #[serde(default = "default_true")]
+    pub follow_game_launch: bool,
+    #[serde(default = "default_proxy_mode")]
+    pub proxy_mode: String,
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+}
+
+fn default_proxy_mode() -> String {
+    "system".to_string()
 }
 
 impl Default for UiAppConfig {
@@ -169,7 +196,14 @@ impl Default for UiAppConfig {
             steam_install_path: None,
             theme: "system".to_string(),
             developer_mode: false,
-            auto_start_ipc: false,
+            ipc_auto_start: true,
+            close_to_tray: true,
+            start_minimized: false,
+            auto_start_on_boot: false,
+            auto_focus_on_request: true,
+            follow_game_launch: true,
+            proxy_mode: default_proxy_mode(),
+            proxy_url: None,
         }
     }
 }
@@ -431,6 +465,36 @@ pub struct SyncProfileVdfResult {
     pub synced: bool,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct UiWorkshopBrowseQuery {
+    pub search_text: Option<String>,
+    pub sort: WorkshopBrowseSort,
+    pub tag: Option<String>,
+    pub page: u32,
+    pub days: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UiWorkshopBrowseItem {
+    pub id: String,
+    pub title: String,
+    pub author: String,
+    pub author_url: Option<String>,
+    pub preview_url: Option<String>,
+    pub rating_image_url: Option<String>,
+    pub rating_stars: Option<u8>,
+    pub file_url: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UiWorkshopBrowseResult {
+    pub page: u32,
+    pub total_pages: Option<u32>,
+    pub total_items: Option<u32>,
+    pub items: Vec<UiWorkshopBrowseItem>,
+    pub source_url: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct UiWorkshopItem {
     pub published_file_id: String,
@@ -514,6 +578,47 @@ pub struct UiIpcStatus {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct UiAutostartStatus {
+    pub supported: bool,
+    pub enabled: bool,
+    pub registered_command: Option<String>,
+    pub current_exe: Option<String>,
+    pub exe_matches: bool,
+}
+
+impl From<platform_win::AutostartStatus> for UiAutostartStatus {
+    fn from(status: platform_win::AutostartStatus) -> Self {
+        Self {
+            supported: status.supported,
+            enabled: status.enabled,
+            registered_command: status.registered_command,
+            current_exe: status.current_exe,
+            exe_matches: status.exe_matches,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UiGameConnection {
+    pub connected: bool,
+    pub last_seen_at: Option<String>,
+    pub client_user_agent: Option<String>,
+    pub request_count: u64,
+    pub ipc_running: bool,
+    pub ipc_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FollowGameLaunchInfo {
+    pub exe_path: String,
+    pub command_line: String,
+    pub script: String,
+    pub ipc_json_path: String,
+    pub start_minimized: bool,
+    pub follow_game_launch_enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct AppStateSummary {
     pub version: String,
     pub config: UiAppConfig,
@@ -558,6 +663,8 @@ const IPC_ENDPOINTS: &[&str] = &[
     "GET /v1/workshop/tasks",
     "GET /v1/servers",
     "POST /v1/auth/ticket",
+    "POST /v1/ui/focus",
+    "GET /v1/workshop/list",
 ];
 
 fn active_instance(cfg: &UiAppConfig) -> Option<UiGameInstance> {
@@ -568,7 +675,7 @@ fn active_instance(cfg: &UiAppConfig) -> Option<UiGameInstance> {
         .cloned()
 }
 
-fn active_root_and_game_dir(state: &AppState) -> Result<(PathBuf, PathBuf), String> {
+pub(crate) fn active_root_and_game_dir(state: &AppState) -> Result<(PathBuf, PathBuf), String> {
     let cfg = state
         .config
         .read()
@@ -824,7 +931,7 @@ fn map_layout(layout: opengmod_core::game::GameLayout) -> UiGameLayout {
     }
 }
 
-fn current_running_game_info(state: &AppState) -> RunningGameInfo {
+pub(crate) fn current_running_game_info(state: &AppState) -> RunningGameInfo {
     if let Ok(mut slot) = state.running_game.write() {
         let info = slot.as_ref().and_then(|tracked| {
             let alive = state
@@ -943,12 +1050,190 @@ pub fn save_config(state: State<'_, AppState>, config: UiAppConfig) -> Result<Ui
     json.push('\n');
     atomic_write(&state.config_path, json.as_bytes()).map_err(|e| e.to_string())?;
 
-    let mut guard = state
-        .config
-        .write()
-        .map_err(|_| "配置锁已损坏".to_string())?;
-    *guard = config.clone();
+    {
+        let mut guard = state
+            .config
+            .write()
+            .map_err(|_| "配置锁已损坏".to_string())?;
+        *guard = config.clone();
+    }
+
+    // Best-effort: keep the Windows Run registry entry in sync with the saved flag.
+    let sync_result = if config.auto_start_on_boot {
+        platform_win::set_autostart(true, config.start_minimized)
+    } else {
+        platform_win::set_autostart(false, config.start_minimized)
+    };
+    if let Err(err) = sync_result {
+        eprintln!("[opengmod-tools] 同步开机自启动失败: {err}");
+    }
+
+    if let Err(err) = apply_proxy_config_from_ui(&state, &config) {
+        return Err(format!("代理配置无效: {err}"));
+    }
+
     Ok(config)
+}
+
+pub(crate) fn apply_proxy_config_from_ui(
+    state: &AppState,
+    cfg: &UiAppConfig,
+) -> Result<Option<String>, String> {
+    let mode = match cfg.proxy_mode.trim().to_ascii_lowercase().as_str() {
+        "custom" => ProxyMode::Custom,
+        "direct" => ProxyMode::Direct,
+        _ => ProxyMode::System,
+    };
+    let proxy_cfg = ProxyConfig {
+        mode,
+        url: cfg
+            .proxy_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+    };
+    let sys_proxy = platform_win::read_system_proxy();
+    let res = state
+        .steam
+        .set_proxy_config(&proxy_cfg, sys_proxy.as_deref())
+        .map_err(format_steam_error);
+    persist_steam_logs_best_effort(state, &state.steam.logs());
+    res
+}
+
+#[tauri::command]
+pub fn get_system_proxy() -> Result<Option<String>, String> {
+    Ok(platform_win::read_system_proxy().map(|url| redact_proxy_url(&url)))
+}
+
+#[tauri::command]
+pub async fn test_proxy(state: State<'_, AppState>) -> Result<ProxyTestResult, String> {
+    let result = state
+        .steam
+        .test_connectivity(DEFAULT_CONNECTIVITY_TEST_URL)
+        .await;
+    persist_steam_logs_best_effort(&state, &state.steam.logs());
+    Ok(result)
+}
+
+#[tauri::command]
+pub fn get_autostart_status() -> UiAutostartStatus {
+    UiAutostartStatus::from(platform_win::get_autostart_status())
+}
+
+#[tauri::command]
+pub fn set_autostart(
+    state: State<'_, AppState>,
+    enabled: bool,
+    start_minimized: bool,
+) -> Result<UiAutostartStatus, String> {
+    let status = platform_win::set_autostart(enabled, start_minimized)?;
+
+    let mut updated = state
+        .config
+        .read()
+        .map_err(|_| "配置锁已损坏".to_string())?
+        .clone();
+    updated.auto_start_on_boot = enabled;
+    updated.start_minimized = start_minimized;
+
+    let mut json = serde_json::to_string_pretty(&updated).map_err(|e| e.to_string())?;
+    json.push('\n');
+    atomic_write(&state.config_path, json.as_bytes()).map_err(|e| e.to_string())?;
+
+    {
+        let mut guard = state
+            .config
+            .write()
+            .map_err(|_| "配置锁已损坏".to_string())?;
+        *guard = updated;
+    }
+
+    Ok(UiAutostartStatus::from(status))
+}
+
+#[tauri::command]
+pub fn get_follow_game_launch_info(
+    state: State<'_, AppState>,
+) -> Result<FollowGameLaunchInfo, String> {
+    let exe = platform_win::current_exe_path()
+        .ok_or_else(|| "无法获取当前程序路径".to_string())?;
+    let exe_path = exe.display().to_string();
+    let command_line = format!(
+        "{} --with-game",
+        platform_win::build_autostart_command(&exe, true)
+    );
+    let escaped_exe = exe_path.replace('\'', "''");
+    let script = format!(
+        "Start-Process -FilePath '{escaped_exe}' -ArgumentList '--with-game','--silent' -WindowStyle Hidden"
+    );
+    let ipc_json_path = default_ipc_discovery_path().display().to_string();
+    let (start_minimized, follow_game_launch_enabled) = state
+        .config
+        .read()
+        .map(|cfg| (cfg.start_minimized, cfg.follow_game_launch))
+        .map_err(|_| "配置锁已损坏".to_string())?;
+
+    Ok(FollowGameLaunchInfo {
+        exe_path,
+        command_line,
+        script,
+        ipc_json_path,
+        start_minimized,
+        follow_game_launch_enabled,
+    })
+}
+
+#[tauri::command]
+pub async fn get_game_connection_status(
+    state: State<'_, AppState>,
+) -> Result<UiGameConnection, String> {
+    let guard = state.ipc.lock().await;
+    match guard.as_ref() {
+        Some(handle) => {
+            let snap = handle.activity();
+            Ok(UiGameConnection {
+                connected: snap.connected,
+                last_seen_at: snap.last_seen_unix_ms.map(|ms| unix_secs_to_iso(ms / 1000)),
+                client_user_agent: snap.client_user_agent,
+                request_count: snap.request_count,
+                ipc_running: true,
+                ipc_url: Some(handle.url()),
+            })
+        }
+        None => Ok(UiGameConnection {
+            connected: false,
+            last_seen_at: None,
+            client_user_agent: None,
+            request_count: 0,
+            ipc_running: false,
+            ipc_url: None,
+        }),
+    }
+}
+
+#[tauri::command]
+pub async fn take_pending_navigation(
+    state: State<'_, AppState>,
+) -> Result<Option<UiFocusRequest>, String> {
+    let mut guard = state
+        .pending_navigation
+        .lock()
+        .map_err(|_| "导航状态锁已损坏".to_string())?;
+    Ok(guard.take())
+}
+
+#[tauri::command]
+pub async fn launch_companion_background(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    ensure_ipc_running(&app, &state).await?;
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.hide();
+    }
+    Ok(true)
 }
 
 #[tauri::command]
@@ -958,10 +1243,23 @@ pub fn detect_game_layout(root_path: String) -> Result<UiGameLayout, String> {
 }
 
 #[tauri::command]
-pub fn launch_game(
+pub async fn launch_game(
+    app: AppHandle,
     state: State<'_, AppState>,
     profile: UiLaunchProfile,
 ) -> Result<RunningGameInfo, String> {
+    launch_game_inner(&app, &state, &profile).await
+}
+
+pub async fn launch_game_inner(
+    app: &AppHandle,
+    state: &AppState,
+    profile: &UiLaunchProfile,
+) -> Result<RunningGameInfo, String> {
+    if current_running_game_info(state).running {
+        return Err("游戏已在运行".to_string());
+    }
+
     let cfg = state
         .config
         .read()
@@ -972,7 +1270,44 @@ pub fn launch_game(
     let root = PathBuf::from(&inst.root_path);
     let exe_path = root.join(&inst.executable);
     let args = build_launch_args(&profile.to_core());
-    let command_line = format!("{} {}", inst.executable, args.join(" "));
+    let command_line = if args.is_empty() {
+        inst.executable.clone()
+    } else {
+        format!("{} {}", inst.executable, args.join(" "))
+    };
+
+    let mut env: Vec<(String, String)> = Vec::new();
+    if cfg.follow_game_launch {
+        if let Err(err) = ensure_ipc_running(app, state).await {
+            state.steam.record_log(
+                "warn",
+                "launch",
+                format!("failed to ensure IPC server before launching game: {err}"),
+            );
+            persist_steam_logs_best_effort(state, &state.steam.logs());
+            eprintln!("[opengmod-tools] 启动游戏前确保 IPC 服务失败: {err}");
+        }
+        let guard = state.ipc.lock().await;
+        if let Some(handle) = guard.as_ref() {
+            state.steam.record_log(
+                "info",
+                "launch",
+                format!("injecting IPC env for game launch ({})", handle.url()),
+            );
+            persist_steam_logs_best_effort(state, &state.steam.logs());
+            env.push(("OPGM_IPC_URL".to_string(), handle.url()));
+            env.push((
+                "OPGM_IPC_TOKEN".to_string(),
+                handle.bearer_token().to_string(),
+            ));
+            if let Some(tools_exe) = platform_win::current_exe_path() {
+                env.push((
+                    "OPGM_TOOLS_EXE".to_string(),
+                    tools_exe.display().to_string(),
+                ));
+            }
+        }
+    }
 
     let handle = state
         .process_launcher
@@ -980,7 +1315,7 @@ pub fn launch_game(
             program: exe_path,
             args,
             cwd: Some(root),
-            env: Vec::new(),
+            env,
         })
         .map_err(|e| format!("启动游戏失败: {e}"))?;
 
@@ -1488,7 +1823,7 @@ fn map_steam_log(entry: SteamLogEntry) -> UiSteamLogEntry {
     }
 }
 
-fn persist_steam_logs_best_effort(state: &AppState, logs: &[SteamLogEntry]) {
+pub(crate) fn persist_steam_logs_best_effort(state: &AppState, logs: &[SteamLogEntry]) {
     let Some(dir) = state.config_path.parent() else {
         return;
     };
@@ -1521,8 +1856,15 @@ pub fn steam_get_logs(state: State<'_, AppState>) -> Result<Vec<UiSteamLogEntry>
     Ok(logs.into_iter().map(map_steam_log).collect())
 }
 
+pub(crate) fn emit_steam_status(app: &AppHandle, state: &AppState) -> SteamStatusResponse {
+    let status = build_steam_status(state);
+    let _ = app.emit("ogm://steam-status", &status);
+    status
+}
+
 #[tauri::command]
 pub async fn steam_login_password(
+    app: AppHandle,
     state: State<'_, AppState>,
     account: String,
     password: String,
@@ -1530,31 +1872,40 @@ pub async fn steam_login_password(
 ) -> Result<SteamStatusResponse, String> {
     // Plaintext passwords are never persisted regardless of `remember`.
     // Only refresh tokens issued by a configured CM backend reach WinTokenStorage.
-    state
+    let res = state
         .steam
         .login_password(&account, &password)
         .await
-        .map_err(format_steam_error)?;
-    Ok(build_steam_status(&state))
+        .map_err(format_steam_error);
+    persist_steam_logs_best_effort(&state, &state.steam.logs());
+    let status = emit_steam_status(&app, &state);
+    res?;
+    Ok(status)
 }
 
 #[tauri::command]
 pub async fn steam_start_qr_login(
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<SteamStatusResponse, String> {
-    let challenge = state
-        .steam
-        .start_qr_login()
-        .await
-        .map_err(format_steam_error)?;
+    let challenge = match state.steam.start_qr_login().await {
+        Ok(c) => c,
+        Err(err) => {
+            persist_steam_logs_best_effort(&state, &state.steam.logs());
+            emit_steam_status(&app, &state);
+            return Err(format_steam_error(err));
+        }
+    };
     if let Ok(mut slot) = state.qr_challenge_id.write() {
         *slot = Some(challenge.challenge_id);
     }
-    Ok(build_steam_status(&state))
+    persist_steam_logs_best_effort(&state, &state.steam.logs());
+    Ok(emit_steam_status(&app, &state))
 }
 
 #[tauri::command]
 pub async fn steam_poll_qr_login(
+    app: AppHandle,
     state: State<'_, AppState>,
     challenge_id: Option<String>,
 ) -> Result<SteamStatusResponse, String> {
@@ -1567,6 +1918,7 @@ pub async fn steam_poll_qr_login(
         Err(err) => {
             let logs = state.steam.logs();
             persist_steam_logs_best_effort(&state, &logs);
+            emit_steam_status(&app, &state);
             return Err(format_steam_error(err));
         }
     };
@@ -1577,25 +1929,32 @@ pub async fn steam_poll_qr_login(
     }
     let logs = state.steam.logs();
     persist_steam_logs_best_effort(&state, &logs);
-    Ok(build_steam_status(&state))
+    Ok(emit_steam_status(&app, &state))
 }
 
 #[tauri::command]
 pub async fn steam_submit_guard(
+    app: AppHandle,
     state: State<'_, AppState>,
     _kind: String,
     code: String,
 ) -> Result<SteamStatusResponse, String> {
-    state
+    let res = state
         .steam
         .submit_steam_guard(&code)
         .await
-        .map_err(format_steam_error)?;
-    Ok(build_steam_status(&state))
+        .map_err(format_steam_error);
+    persist_steam_logs_best_effort(&state, &state.steam.logs());
+    let status = emit_steam_status(&app, &state);
+    res?;
+    Ok(status)
 }
 
 #[tauri::command]
-pub async fn steam_logout(state: State<'_, AppState>) -> Result<SteamStatusResponse, String> {
+pub async fn steam_logout(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<SteamStatusResponse, String> {
     state.steam.logout().await.map_err(format_steam_error)?;
     if let Ok(mut slot) = state.qr_challenge_id.write() {
         *slot = None;
@@ -1603,7 +1962,8 @@ pub async fn steam_logout(state: State<'_, AppState>) -> Result<SteamStatusRespo
     if let Ok(mut synced) = state.profile_vdf_synced.write() {
         *synced = false;
     }
-    Ok(build_steam_status(&state))
+    persist_steam_logs_best_effort(&state, &state.steam.logs());
+    Ok(emit_steam_status(&app, &state))
 }
 
 #[tauri::command]
@@ -1650,6 +2010,51 @@ pub fn steam_parse_workshop_input(
         .into_iter()
         .map(|id| id.to_string())
         .collect())
+}
+
+#[tauri::command]
+pub async fn steam_browse_workshop(
+    state: State<'_, AppState>,
+    query: UiWorkshopBrowseQuery,
+) -> Result<UiWorkshopBrowseResult, String> {
+    let steam_query = WorkshopBrowseQuery {
+        search_text: query.search_text,
+        sort: query.sort,
+        tag: query.tag,
+        page: query.page,
+        days: query.days,
+        tags: Vec::new(),
+    };
+    let res = match state.steam.browse_workshop(&steam_query).await {
+        Ok(r) => r,
+        Err(err) => {
+            let logs = state.steam.logs();
+            persist_steam_logs_best_effort(&state, &logs);
+            return Err(format_steam_error(err));
+        }
+    };
+    let logs = state.steam.logs();
+    persist_steam_logs_best_effort(&state, &logs);
+    Ok(UiWorkshopBrowseResult {
+        page: res.page,
+        total_pages: res.total_pages,
+        total_items: res.total_items,
+        items: res
+            .items
+            .into_iter()
+            .map(|item| UiWorkshopBrowseItem {
+                id: item.id.to_string(),
+                title: item.title,
+                author: item.author,
+                author_url: item.author_url,
+                preview_url: item.preview_url,
+                rating_image_url: item.rating_image_url,
+                rating_stars: item.rating_stars,
+                file_url: item.file_url,
+            })
+            .collect(),
+        source_url: res.source_url,
+    })
 }
 
 #[tauri::command]
@@ -1741,12 +2146,82 @@ pub async fn steam_get_collection_info(
     })
 }
 
+fn detect_steamcmd_path(cfg: &UiAppConfig, game_root: &Path) -> Option<PathBuf> {
+    if let Some(sp) = cfg.steam_install_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let p = Path::new(sp);
+        if p.is_file()
+            && p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("steamcmd.exe") || n == "steamcmd")
+        {
+            return Some(p.to_path_buf());
+        }
+        for name in ["steamcmd.exe", "steamcmd"] {
+            let cand = p.join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+
+    let manifest = game_root.join("steamapps").join("appmanifest_4000.acf");
+    if let Ok(text) = std::fs::read_to_string(&manifest) {
+        for line in text.lines() {
+            let lower = line.to_ascii_lowercase();
+            if lower.contains("launcherpath") {
+                let parts: Vec<&str> = line.split('"').collect();
+                if parts.len() >= 4 {
+                    let lp = parts[3].replace("\\\\", "\\");
+                    let p = Path::new(&lp);
+                    if p.is_file() {
+                        return Some(p.to_path_buf());
+                    }
+                    let cand = p.join("steamcmd.exe");
+                    if cand.is_file() {
+                        return Some(cand);
+                    }
+                }
+            }
+        }
+    }
+
+    for fixed in [
+        r"C:\Users\12\Downloads\steamcmd\steamcmd.exe",
+        r"D:\srceng\steamcmd\steamcmd.exe",
+        r"C:\steamcmd\steamcmd.exe",
+    ] {
+        let p = Path::new(fixed);
+        if p.is_file() {
+            return Some(p.to_path_buf());
+        }
+    }
+
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            for name in ["steamcmd.exe", "steamcmd"] {
+                let cand = dir.join(name);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    None
+}
+
 #[tauri::command]
-pub fn steam_enqueue_download(
+pub async fn steam_enqueue_download(
     state: State<'_, AppState>,
     ids: Vec<String>,
 ) -> Result<Vec<UiDownloadTask>, String> {
+    let cfg = state
+        .config
+        .read()
+        .map_err(|_| "配置锁已损坏".to_string())?
+        .clone();
     let (root, _) = active_root_and_game_dir(&state)?;
+    let tool = detect_steamcmd_path(&cfg, &root);
+    state.steam.set_external_tool_path(tool);
     let out_base = root.join("content").join("workshop").join("garrysmod");
     let mut created = Vec::new();
     for raw_id in ids {
@@ -1760,6 +2235,7 @@ pub fn steam_enqueue_download(
             .map_err(format_steam_error)?;
         created.push(map_download_task(task));
     }
+    persist_steam_logs_best_effort(&state, &state.steam.logs());
     Ok(created)
 }
 
@@ -1859,22 +2335,14 @@ pub async fn steam_ipc_status(state: State<'_, AppState>) -> Result<UiIpcStatus,
 
 #[tauri::command]
 pub async fn steam_ipc_toggle(
+    app: AppHandle,
     state: State<'_, AppState>,
     enable: bool,
 ) -> Result<UiIpcStatus, String> {
-    let mut guard = state.ipc.lock().await;
     if enable {
-        if guard.is_none() {
-            let handle = state
-                .steam
-                .start_ipc(IpcConfig::loopback_ephemeral())
-                .await
-                .map_err(format_steam_error)?;
-            *guard = Some(handle);
-        }
-    } else if let Some(handle) = guard.take() {
-        handle.shutdown().await;
+        ensure_ipc_running(&app, &state).await?;
+    } else {
+        crate::stop_ipc_and_cleanup(&state).await;
     }
-    drop(guard);
     Ok(build_ipc_status(&state).await)
 }

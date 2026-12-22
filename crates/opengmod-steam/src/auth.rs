@@ -290,6 +290,9 @@ pub trait SteamAuthBackend: Send + Sync {
     /// Optionally attach the service's redacted diagnostic logger.
     fn attach_logger(&self, _logger: crate::log::SteamLogger) {}
 
+    /// Optionally attach the service's hot-swappable HTTP client.
+    fn attach_shared_http(&self, _shared_http: crate::proxy::SharedHttpClient) {}
+
     fn login_password<'a>(
         &'a self,
         username: &'a str,

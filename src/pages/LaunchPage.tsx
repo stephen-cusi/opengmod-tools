@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
-import { Play, Square, Plus, Trash2, Copy, Save, Terminal } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Play, Square, Plus, Trash2, Copy, Terminal, RotateCcw, Check } from "lucide-react";
 import type {
   AppConfig,
   DxvkConf,
@@ -7,7 +7,7 @@ import type {
   LaunchProfile,
   RunningGameInfo,
 } from "../types/models";
-import { buildFullCommandLine, formatDuration } from "../utils/format";
+import { buildFullCommandLine, buildLaunchArgs, formatDuration } from "../utils/format";
 import { PageHeader } from "../components/PageHeader";
 import { StatusBadge } from "../components/StatusBadge";
 
@@ -73,6 +73,37 @@ const FLAG_GROUPS: Array<{
   },
 ];
 
+function createBareProfile(id: string, name: string): LaunchProfile {
+  return {
+    id,
+    name,
+    branch: "",
+    windowed: false,
+    noborder: false,
+    width: null,
+    height: null,
+    novid: false,
+    console: false,
+    condebug: false,
+    nocrashdialog: false,
+    nosteam: false,
+    insecure: false,
+    nomouse: false,
+    nojoy: false,
+    nosound: false,
+    map: "",
+    mat_picmip: null,
+    extra_args: "",
+  };
+}
+
+function summarizeProfileArgs(profile: LaunchProfile): string {
+  const args = buildLaunchArgs(profile);
+  if (args.length === 0) return "无附加参数";
+  const preview = args.slice(0, 4).join(" ");
+  return args.length > 4 ? `${preview} ...` : preview;
+}
+
 export function LaunchPage({
   config,
   layout,
@@ -90,13 +121,82 @@ export function LaunchPage({
       config.profiles.find((p) => p.id === config.active_profile_id) ?? config.profiles[0];
     return found ? { ...found } : null;
   });
-  const [saving, setSaving] = useState(false);
+  const [saveState, setSaveState] = useState<"idle" | "saving" | "saved" | "error">("idle");
+  const [saveError, setSaveError] = useState<string | null>(null);
 
+  const configRef = useRef(config);
+  configRef.current = config;
+  const onSaveConfigRef = useRef(onSaveConfig);
+  onSaveConfigRef.current = onSaveConfig;
+  const draftRef = useRef<LaunchProfile | null>(draft);
+  draftRef.current = draft;
+  const dirtyRef = useRef(false);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const persistProfile = useCallback(async (nextProfile: LaunchProfile, activeId?: string) => {
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    const baseCfg = configRef.current;
+    const profiles = baseCfg.profiles.map((p) => (p.id === nextProfile.id ? nextProfile : p));
+    dirtyRef.current = false;
+    setSaveState("saving");
+    setSaveError(null);
+    try {
+      await onSaveConfigRef.current({
+        ...baseCfg,
+        active_profile_id: activeId ?? nextProfile.id,
+        profiles,
+      });
+      setSaveState("saved");
+    } catch (err) {
+      dirtyRef.current = true;
+      setSaveState("error");
+      setSaveError(String(err));
+    }
+  }, []);
+
+  const flushPendingSave = useCallback(async () => {
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    if (dirtyRef.current && draftRef.current) {
+      await persistProfile(draftRef.current);
+    }
+  }, [persistProfile]);
+
+  // Flush any pending auto-save on unmount
   useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+      if (dirtyRef.current && draftRef.current) {
+        const baseCfg = configRef.current;
+        const target = draftRef.current;
+        const profiles = baseCfg.profiles.map((p) => (p.id === target.id ? target : p));
+        dirtyRef.current = false;
+        void onSaveConfigRef.current({
+          ...baseCfg,
+          active_profile_id: target.id,
+          profiles,
+        });
+      }
+    };
+  }, []);
+
+  // Only reset draft when switching selected profile or if selected profile was removed
+  useEffect(() => {
+    if (draftRef.current?.id === selectedId) return;
     const found = config.profiles.find((p) => p.id === selectedId) ?? config.profiles[0];
     if (found) {
       setSelectedId(found.id);
       setDraft({ ...found });
+      setSaveState("idle");
+      setSaveError(null);
     }
   }, [selectedId, config.profiles]);
 
@@ -109,66 +209,103 @@ export function LaunchPage({
     [executable, draft]
   );
 
+  const scheduleAutoSave = useCallback(
+    (next: LaunchProfile) => {
+      dirtyRef.current = true;
+      setSaveState("saving");
+      setSaveError(null);
+      if (timerRef.current !== null) clearTimeout(timerRef.current);
+      timerRef.current = setTimeout(() => {
+        void persistProfile(next);
+      }, 350);
+    },
+    [persistProfile]
+  );
+
   const updateDraft = <K extends keyof LaunchProfile>(key: K, value: LaunchProfile[K]) => {
-    setDraft((prev) => (prev ? { ...prev, [key]: value } : prev));
+    setDraft((prev) => {
+      if (!prev) return prev;
+      const next = { ...prev, [key]: value };
+      draftRef.current = next;
+      scheduleAutoSave(next);
+      return next;
+    });
   };
 
-  const handleSave = async () => {
-    if (!draft) return;
-    setSaving(true);
+  const handleSelectProfile = async (id: string) => {
+    if (id === selectedId) return;
+    await flushPendingSave();
+    const target = configRef.current.profiles.find((p) => p.id === id);
+    if (!target) return;
+    setSelectedId(id);
+    setDraft({ ...target });
+    draftRef.current = { ...target };
+    setSaveState("saving");
     try {
-      const profiles = config.profiles.map((p) => (p.id === draft.id ? draft : p));
-      await onSaveConfig({ ...config, active_profile_id: draft.id, profiles });
-      onNotify("ok", `已保存启动配置「${draft.name}」`);
-    } finally {
-      setSaving(false);
+      await onSaveConfigRef.current({
+        ...configRef.current,
+        active_profile_id: id,
+      });
+      setSaveState("saved");
+    } catch (err) {
+      setSaveState("error");
+      setSaveError(String(err));
     }
+  };
+
+  const handleClearArgs = async () => {
+    if (!draft) return;
+    const cleared = createBareProfile(draft.id, draft.name);
+    setDraft(cleared);
+    draftRef.current = cleared;
+    await persistProfile(cleared);
+    onNotify("info", "已清空启动参数（仅保留可执行文件）");
+  };
+
+  const handleLaunchClick = async () => {
+    if (!draft) return;
+    await flushPendingSave();
+    await onLaunch(draftRef.current ?? draft);
   };
 
   const handleAddProfile = async () => {
+    await flushPendingSave();
     const id = `profile-${Date.now()}`;
-    const newProfile: LaunchProfile = {
-      id,
-      name: `新建配置 ${config.profiles.length + 1}`,
-      branch: "dev",
-      windowed: true,
-      noborder: false,
-      width: 1280,
-      height: 720,
-      novid: true,
-      console: true,
-      condebug: false,
-      nocrashdialog: true,
-      nosteam: false,
-      insecure: true,
-      nomouse: false,
-      nojoy: true,
-      nosound: false,
-      map: "",
-      mat_picmip: null,
-      extra_args: "",
-    };
-    await onSaveConfig({
-      ...config,
+    const newProfile = createBareProfile(id, `新建配置 ${configRef.current.profiles.length + 1}`);
+    const nextCfg: AppConfig = {
+      ...configRef.current,
       active_profile_id: id,
-      profiles: [...config.profiles, newProfile],
-    });
+      profiles: [...configRef.current.profiles, newProfile],
+    };
+    await onSaveConfigRef.current(nextCfg);
     setSelectedId(id);
-    onNotify("ok", "已创建新的启动配置");
+    setDraft({ ...newProfile });
+    draftRef.current = { ...newProfile };
+    setSaveState("saved");
+    onNotify("ok", "已创建新的空白启动配置");
   };
 
   const handleDeleteProfile = async (id: string) => {
-    if (config.profiles.length <= 1) {
+    if (configRef.current.profiles.length <= 1) {
       onNotify("err", "至少需要保留一个启动配置");
       return;
     }
-    const remaining = config.profiles.filter((p) => p.id !== id);
-    await onSaveConfig({
-      ...config,
-      active_profile_id: remaining[0].id,
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    dirtyRef.current = false;
+    const remaining = configRef.current.profiles.filter((p) => p.id !== id);
+    const nextActive = remaining[0];
+    await onSaveConfigRef.current({
+      ...configRef.current,
+      active_profile_id: nextActive.id,
       profiles: remaining,
     });
-    setSelectedId(remaining[0].id);
+    setSelectedId(nextActive.id);
+    setDraft({ ...nextActive });
+    draftRef.current = { ...nextActive };
+    setSaveState("saved");
     onNotify("info", "已删除启动配置");
   };
 
@@ -217,7 +354,7 @@ export function LaunchPage({
             ) : (
               <button
                 type="button"
-                onClick={() => void onLaunch(draft)}
+                onClick={() => void handleLaunchClick()}
                 className="btn-primary inline-flex items-center gap-1.5 rounded-lg px-4 py-1.5 text-[12.5px] font-semibold"
               >
                 <Play className="h-3.5 w-3.5 fill-current" />
@@ -281,7 +418,7 @@ export function LaunchPage({
                   >
                     <button
                       type="button"
-                      onClick={() => setSelectedId(p.id)}
+                      onClick={() => void handleSelectProfile(p.id)}
                       className="min-w-0 flex-1 text-left"
                     >
                       <div className="truncate font-medium">{p.name}</div>
@@ -289,7 +426,7 @@ export function LaunchPage({
                         className="truncate font-mono text-[11px]"
                         style={{ color: "var(--text-muted)" }}
                       >
-                        -branch {p.branch || "dev"} · {p.width}x{p.height}
+                        {summarizeProfileArgs(p.id === draft.id ? draft : p)}
                       </div>
                     </button>
                     {config.profiles.length > 1 && (
@@ -362,7 +499,7 @@ export function LaunchPage({
                   type="text"
                   value={draft.branch}
                   onChange={(e) => updateDraft("branch", e.target.value)}
-                  placeholder="dev"
+                  placeholder="默认（不传 -branch）"
                   className="ui-input w-full px-3 py-1.5 font-mono text-[12.5px]"
                 />
               </div>
@@ -375,8 +512,14 @@ export function LaunchPage({
                 </label>
                 <input
                   type="number"
-                  value={draft.width}
-                  onChange={(e) => updateDraft("width", Number(e.target.value) || 0)}
+                  min={0}
+                  value={draft.width !== null && draft.width > 0 ? draft.width : ""}
+                  onChange={(e) => {
+                    const v = e.target.value.trim();
+                    const n = v === "" ? null : Number(v);
+                    updateDraft("width", n !== null && Number.isFinite(n) && n > 0 ? Math.floor(n) : null);
+                  }}
+                  placeholder="默认"
                   className="ui-input w-full px-3 py-1.5 font-mono text-[12.5px] tabular-nums"
                 />
               </div>
@@ -386,8 +529,14 @@ export function LaunchPage({
                 </label>
                 <input
                   type="number"
-                  value={draft.height}
-                  onChange={(e) => updateDraft("height", Number(e.target.value) || 0)}
+                  min={0}
+                  value={draft.height !== null && draft.height > 0 ? draft.height : ""}
+                  onChange={(e) => {
+                    const v = e.target.value.trim();
+                    const n = v === "" ? null : Number(v);
+                    updateDraft("height", n !== null && Number.isFinite(n) && n > 0 ? Math.floor(n) : null);
+                  }}
+                  placeholder="默认"
                   className="ui-input w-full px-3 py-1.5 font-mono text-[12.5px] tabular-nums"
                 />
               </div>
@@ -496,15 +645,33 @@ export function LaunchPage({
               />
             </div>
 
-            <div className="flex justify-end">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t pt-3" style={{ borderColor: "var(--border-subtle)" }}>
+              <div className="flex items-center gap-2 text-[12px]">
+                {saveState === "saving" && (
+                  <span style={{ color: "var(--text-muted)" }}>正在保存...</span>
+                )}
+                {saveState === "saved" && (
+                  <span className="inline-flex items-center gap-1" style={{ color: "var(--status-ok)" }}>
+                    <Check className="h-3.5 w-3.5" />
+                    已自动保存
+                  </span>
+                )}
+                {saveState === "idle" && (
+                  <span style={{ color: "var(--text-muted)" }}>修改参数后自动保存</span>
+                )}
+                {saveState === "error" && (
+                  <span style={{ color: "var(--status-err)" }}>
+                    自动保存失败：{saveError}
+                  </span>
+                )}
+              </div>
               <button
                 type="button"
-                onClick={() => void handleSave()}
-                disabled={saving}
-                className="btn-primary inline-flex items-center gap-1.5 rounded-lg px-4 py-1.5 text-[12.5px] font-semibold"
+                onClick={() => void handleClearArgs()}
+                className="btn-ghost inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12px] font-medium"
               >
-                <Save className="h-3.5 w-3.5" />
-                {saving ? "保存中..." : "保存当前预设"}
+                <RotateCcw className="h-3.5 w-3.5" />
+                清空参数
               </button>
             </div>
           </div>

@@ -369,13 +369,27 @@ export function SteamPage({
             <div className="flex items-center gap-2">
               {loggedIn ? (
                 <ShieldCheck className="h-4.5 w-4.5" style={{ color: "var(--status-ok)" }} />
+              ) : status.auth.state === "Connecting" ? (
+                <RefreshCw className="h-4.5 w-4.5 animate-spin" style={{ color: "var(--accent-primary)" }} />
               ) : (
                 <Lock className="h-4.5 w-4.5" style={{ color: "var(--status-warn)" }} />
               )}
               <h2 className="text-[14px] font-semibold">账号登录门控</h2>
             </div>
-            <StatusBadge tone={loggedIn ? "ok" : "warn"}>
-              {loggedIn ? "已登录：在线功能已解锁" : "未登录：在线功能已锁定"}
+            <StatusBadge
+              tone={
+                loggedIn
+                  ? "ok"
+                  : status.auth.state === "Connecting"
+                    ? "accent"
+                    : "warn"
+              }
+            >
+              {loggedIn
+                ? "已登录：在线功能已解锁"
+                : status.auth.state === "Connecting"
+                  ? "正在恢复 Steam 登录..."
+                  : "未登录：下载与账号功能已锁定"}
             </StatusBadge>
           </div>
 

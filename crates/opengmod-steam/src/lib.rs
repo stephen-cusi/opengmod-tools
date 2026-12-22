@@ -1,9 +1,11 @@
 //! Account-gated Steam companion service for OpenGMod.
 //!
 //! Design invariants:
-//! - Every online operation (Workshop metadata/downloads, profile/avatar sync,
-//!   server list queries, AuthSessionTicket requests) requires an authenticated
-//!   Steam session and returns `SteamError::LoginRequired` when logged out.
+//! - Account-gated operations (Workshop downloads, player profile/avatar sync,
+//!   server list queries, AuthSessionTicket requests) require an authenticated
+//!   Steam session and return `SteamError::LoginRequired` when logged out.
+//! - Public read-only Workshop browse, item details, and collection details are
+//!   accessible without Steam login (IPC still requires the local Bearer token).
 //! - Never fabricates remote data or fakes login/downloads.
 //! - Honest VAC boundary: `vac_supported` is always `false`.
 
@@ -16,6 +18,7 @@ pub mod error;
 pub mod ipc;
 pub mod log;
 pub mod profile;
+pub mod proxy;
 pub mod servers;
 pub mod workshop;
 
@@ -32,7 +35,11 @@ pub use auth::{
     VAC_UNSUPPORTED_REASON,
 };
 pub use error::{SteamError, SteamGuardKind, SteamResult};
-pub use ipc::{start_ipc_server, IpcConfig, IpcServerHandle, IpcStatus};
+pub use ipc::{
+    default_ipc_discovery_path, start_ipc_server, start_ipc_server_with_options,
+    GameActivitySnapshot, IpcConfig, IpcDiscoveryFile, IpcServerHandle, IpcServerOptions, IpcStatus,
+    UiFocusRequest, IPC_DISCOVERY_FILE_NAME,
+};
 pub use log::{SteamLogEntry, SteamLogger, MAX_STEAM_LOG_ENTRIES};
 pub use profile::{
     avatar_filename, fetch_avatar_bytes, format_profile_vdf, parse_profile_vdf, read_profile_vdf,
@@ -40,15 +47,25 @@ pub use profile::{
     write_profile_vdf_atomic, PlayerProfile, MAX_AVATAR_BYTES, PROFILE_VDF_FILENAME,
     STEAM_AVATAR_ORIGINS,
 };
+pub use proxy::{
+    build_http_client_with_proxy, normalize_proxy_url, probe_connectivity, redact_proxy_url,
+    resolve_effective_proxy_label, ProxyConfig, ProxyMode, ProxyTestResult, SharedHttpClient,
+    DEFAULT_CONNECTIVITY_TEST_URL,
+};
 pub use servers::{
     AuthTicketResult, ServerClient, ServerEntry, ServerQueryBackend, ServerQueryFilter,
     UnconfiguredServerBackend,
 };
 pub use workshop::{
-    fetch_collection_details, fetch_published_file_details, parse_published_file_details_json,
-    parse_workshop_input, DownloadProgress, DownloadQueue, DownloadStatus, DownloadTask,
-    ExternalToolBackend, ExternalToolKind, NativeCdnBackend, WorkshopBackend, WorkshopClient,
-    WorkshopCollection, WorkshopItem,
+    build_workshop_browse_url, decode_maybe_gzip_limited, detect_image_content_type,
+    fetch_collection_details, fetch_published_file_details, fetch_published_file_details_batch,
+    fetch_workshop_browse, parse_published_file_details_batch_json,
+    parse_published_file_details_json, parse_workshop_browse_html, parse_workshop_browse_ssr,
+    parse_workshop_input, validate_steam_image_url, CachedPreviewImage, DownloadProgress,
+    DownloadQueue, DownloadStatus, DownloadTask, ExternalToolBackend, ExternalToolKind,
+    NativeCdnBackend, WorkshopBackend, WorkshopBrowseItem, WorkshopBrowseQuery,
+    WorkshopBrowseResult, WorkshopBrowseSort, WorkshopClient, WorkshopCollection, WorkshopItem,
+    MAX_PREVIEW_IMAGE_BYTES, STEAM_IMAGE_HOSTS,
 };
 
 /// Status snapshot exposed by `SteamService::status` and `GET /v1/status`.
@@ -68,8 +85,8 @@ pub struct SteamServiceStatus {
 pub fn build_http_client() -> SteamResult<reqwest::Client> {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(15))
+        .connect_timeout(Duration::from_secs(12))
+        .timeout(Duration::from_secs(45))
         .user_agent(concat!("OpenGMod-Steam/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|err| SteamError::Network(err.to_string()))
@@ -81,7 +98,7 @@ pub struct SteamService {
     auth: AuthGate,
     auth_backend: Arc<dyn SteamAuthBackend>,
     token_storage: Arc<dyn TokenStorage>,
-    http: reqwest::Client,
+    shared_http: SharedHttpClient,
     workshop: WorkshopClient,
     servers: ServerClient,
     logger: SteamLogger,
@@ -110,9 +127,16 @@ impl SteamService {
         http: reqwest::Client,
     ) -> SteamResult<Self> {
         let logger = SteamLogger::default();
+        let shared_http = SharedHttpClient::new(http, None);
         auth_backend.attach_logger(logger.clone());
+        auth_backend.attach_shared_http(shared_http.clone());
         let auth = AuthGate::new();
-        let workshop = WorkshopClient::new(auth.clone(), http.clone(), workshop_backend);
+        let workshop = WorkshopClient::with_shared_http(
+            auth.clone(),
+            shared_http.clone(),
+            workshop_backend,
+            logger.clone(),
+        );
         let servers = ServerClient::new(auth.clone(), server_backend);
         logger.info(
             "service",
@@ -126,11 +150,67 @@ impl SteamService {
             auth,
             auth_backend,
             token_storage,
-            http,
+            shared_http,
             workshop,
             servers,
             logger,
         })
+    }
+
+    /// Hot-swap the outgoing HTTP proxy configuration used by Workshop, profile,
+    /// and auth Web API requests. Returns the redacted effective proxy URL, if any.
+    pub fn set_proxy_config(
+        &self,
+        config: &ProxyConfig,
+        system_proxy: Option<&str>,
+    ) -> SteamResult<Option<String>> {
+        let client = build_http_client_with_proxy(config, system_proxy)?;
+        let effective = resolve_effective_proxy_label(config, system_proxy)?;
+        self.shared_http.replace(client, effective.clone());
+        self.logger.info(
+            "proxy",
+            format!(
+                "proxy configured (mode={}, effective={})",
+                config.mode.as_str(),
+                effective.as_deref().unwrap_or("direct")
+            ),
+        );
+        Ok(effective)
+    }
+
+    /// Return the currently active redacted proxy URL, if any.
+    pub fn effective_proxy(&self) -> Option<String> {
+        self.shared_http.effective_proxy()
+    }
+
+    /// Probe connectivity against `url` (or default Workshop browse URL if empty).
+    pub async fn test_connectivity(&self, url: &str) -> ProxyTestResult {
+        let client = self.shared_http.get();
+        let effective = self.shared_http.effective_proxy();
+        let result = probe_connectivity(&client, url, effective.clone()).await;
+        if result.ok {
+            self.logger.info(
+                "proxy",
+                format!(
+                    "connectivity ok (status={:?}, latency={}ms, proxy={})",
+                    result.status,
+                    result.latency_ms,
+                    effective.as_deref().unwrap_or("direct")
+                ),
+            );
+        } else {
+            self.logger.warn(
+                "proxy",
+                format!(
+                    "connectivity failed (status={:?}, latency={}ms, proxy={}, err={})",
+                    result.status,
+                    result.latency_ms,
+                    effective.as_deref().unwrap_or("direct"),
+                    result.error.as_deref().unwrap_or("unknown")
+                ),
+            );
+        }
+        result
     }
 
     /// Return a snapshot of redacted Steam protocol and login logs.
@@ -361,7 +441,7 @@ impl SteamService {
             session.avatar_url.clone(),
         )?;
         let avatar_bytes = match profile.avatar_url.as_deref() {
-            Some(url) => fetch_avatar_bytes(&self.http, url).await.ok(),
+            Some(url) => fetch_avatar_bytes(&self.shared_http.get(), url).await.ok(),
             None => None,
         };
         write_profile_vdf_atomic(game_dir, &profile, avatar_bytes.as_deref())
@@ -372,12 +452,33 @@ impl SteamService {
         parse_workshop_input(input)
     }
 
-    /// Fetch Workshop item metadata (account-gated).
+    /// Fetch Workshop item metadata (public read-only, no login required).
     pub async fn get_workshop_info(&self, workshop_id: u64) -> SteamResult<WorkshopItem> {
         self.workshop.get_item_info(workshop_id).await
     }
 
-    /// Fetch Workshop collection metadata (account-gated).
+    /// Browse and search Garry's Mod Workshop items (public read-only, no login required).
+    pub async fn browse_workshop(
+        &self,
+        query: &WorkshopBrowseQuery,
+    ) -> SteamResult<WorkshopBrowseResult> {
+        self.workshop.browse_workshop(query).await
+    }
+
+    /// Browse Workshop items bypassing the in-memory TTL cache.
+    pub async fn browse_workshop_fresh(
+        &self,
+        query: &WorkshopBrowseQuery,
+    ) -> SteamResult<WorkshopBrowseResult> {
+        self.workshop.browse_workshop_fresh(query).await
+    }
+
+    /// Fetch and cache a Workshop preview thumbnail (public read-only, max 2 MiB).
+    pub async fn get_workshop_preview(&self, workshop_id: u64) -> SteamResult<CachedPreviewImage> {
+        self.workshop.get_preview_image(workshop_id).await
+    }
+
+    /// Fetch Workshop collection metadata (public read-only, no login required).
     pub async fn get_collection_info(&self, collection_id: u64) -> SteamResult<WorkshopCollection> {
         self.workshop.get_collection_info(collection_id).await
     }
@@ -390,6 +491,19 @@ impl SteamService {
         output_dir: PathBuf,
     ) -> SteamResult<DownloadTask> {
         self.workshop.enqueue_download(workshop_id, title, output_dir)
+    }
+
+    /// Configure or clear an optional external downloader (`steamcmd.exe` / `DepotDownloader`).
+    pub fn set_external_tool(&self, tool: Option<ExternalToolBackend>) {
+        self.workshop.set_external_tool(tool);
+    }
+
+    /// Convenience helper to configure an external `steamcmd.exe` path (or clear with `None`).
+    pub fn set_external_tool_path(&self, path: Option<PathBuf>) {
+        let tool = path.map(|exe| {
+            ExternalToolBackend::new(ExternalToolKind::SteamCmd, exe, GARRYSMOD_APP_ID)
+        });
+        self.workshop.set_external_tool(tool);
     }
 
     pub fn list_downloads(&self) -> Vec<DownloadTask> {

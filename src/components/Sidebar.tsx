@@ -22,6 +22,7 @@ interface SidebarProps {
   isPreview: boolean;
   gameRunning: boolean;
   steamLoggedIn: boolean;
+  steamConnecting?: boolean;
   conflictCount: number;
 }
 
@@ -48,6 +49,7 @@ export function Sidebar({
   isPreview,
   gameRunning,
   steamLoggedIn,
+  steamConnecting = false,
   conflictCount,
 }: SidebarProps) {
   return (
@@ -115,11 +117,21 @@ export function Sidebar({
               )}
               {item.id === "steam" && (
                 <span
-                  className="h-2 w-2 rounded-full"
+                  className={`h-2 w-2 rounded-full ${steamConnecting ? "animate-pulse" : ""}`}
                   style={{
-                    backgroundColor: steamLoggedIn ? "var(--status-ok)" : "var(--status-warn)",
+                    backgroundColor: steamLoggedIn
+                      ? "var(--status-ok)"
+                      : steamConnecting
+                        ? "var(--accent-primary)"
+                        : "var(--status-warn)",
                   }}
-                  title={steamLoggedIn ? "Steam 已登录" : "Steam 未登录"}
+                  title={
+                    steamLoggedIn
+                      ? "Steam 已登录"
+                      : steamConnecting
+                        ? "正在恢复 Steam 登录..."
+                        : "Steam 未登录"
+                  }
                 />
               )}
               {item.id === "addons" && conflictCount > 0 && (

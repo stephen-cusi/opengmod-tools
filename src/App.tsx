@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { api, isTauri } from "./api/client";
 import type {
   AddonEntry,
@@ -6,9 +7,12 @@ import type {
   AppStateSummary,
   ConflictReport,
   DxvkConf,
+  GameConnectionStatus,
   LaunchProfile,
   MountCfg,
   NavPage,
+  NavigatePayload,
+  SteamStatusResponse,
   ThemeMode,
 } from "./types/models";
 import { Sidebar } from "./components/Sidebar";
@@ -43,6 +47,20 @@ function applyThemeToDocument(resolved: "dark" | "light") {
   root.style.colorScheme = resolved;
 }
 
+const NAV_PAGES: ReadonlySet<string> = new Set<NavPage>([
+  "dashboard",
+  "launch",
+  "steam",
+  "workshop",
+  "addons",
+  "logs",
+  "settings",
+]);
+
+function isNavPage(value: unknown): value is NavPage {
+  return typeof value === "string" && NAV_PAGES.has(value);
+}
+
 export function App() {
   const [activePage, setActivePage] = useState<NavPage>("dashboard");
   const [theme, setTheme] = useState<ThemeMode>("system");
@@ -58,6 +76,8 @@ export function App() {
   const [busy, setBusy] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [gameConnection, setGameConnection] = useState<GameConnectionStatus | null>(null);
+  const [workshopFocus, setWorkshopFocus] = useState<{ id: string; seq: number } | null>(null);
 
   const preview = !isTauri();
 
@@ -106,6 +126,116 @@ export function App() {
     void refreshAll();
   }, [refreshAll]);
 
+  const applyNavigation = useCallback((payload: NavigatePayload | null | undefined) => {
+    if (!payload) return;
+    if (isNavPage(payload.tab)) {
+      setActivePage(payload.tab);
+    }
+    const workshopId = typeof payload.workshop_id === "string" ? payload.workshop_id : "";
+    if (/^\d+$/.test(workshopId) && workshopId !== "0") {
+      setActivePage("workshop");
+      setWorkshopFocus((prev) => ({ id: workshopId, seq: (prev?.seq ?? 0) + 1 }));
+    }
+  }, []);
+
+  // Listen for backend navigation/notice events and consume start-up navigation args
+  useEffect(() => {
+    if (!isTauri()) return;
+    let cancelled = false;
+    const unlisteners: Array<() => void> = [];
+
+    void (async () => {
+      try {
+        const offNavigate = await listen<NavigatePayload>("ogm://navigate", (event) => {
+          applyNavigation(event.payload);
+        });
+        if (cancelled) offNavigate();
+        else unlisteners.push(offNavigate);
+
+        const offNotice = await listen<{ tone?: "ok" | "err" | "info"; message?: string }>(
+          "ogm://notice",
+          (event) => {
+            if (event.payload?.message) {
+              notify(event.payload.tone ?? "info", event.payload.message);
+            }
+          }
+        );
+        if (cancelled) offNotice();
+        else unlisteners.push(offNotice);
+
+        const offSteamStatus = await listen<SteamStatusResponse | undefined>(
+          "ogm://steam-status",
+          (event) => {
+            const payload = event.payload;
+            if (payload && typeof payload.logged_in === "boolean" && payload.auth) {
+              setAppState((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      steam_status: payload,
+                      ipc_status: { ...prev.ipc_status, logged_in: payload.logged_in },
+                    }
+                  : prev
+              );
+            }
+            void Promise.all([
+              api.steamGetStatus(),
+              api.steamIpcStatus().catch(() => null),
+            ])
+              .then(([st, ipc]) => {
+                if (cancelled) return;
+                setAppState((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        steam_status: st,
+                        ipc_status: ipc ?? { ...prev.ipc_status, logged_in: st.logged_in },
+                      }
+                    : prev
+                );
+              })
+              .catch(() => undefined);
+          }
+        );
+        if (cancelled) offSteamStatus();
+        else unlisteners.push(offSteamStatus);
+      } catch {
+        // Listener registration failures should not break the workspace
+      }
+    })();
+
+    void api
+      .takePendingNavigation()
+      .then((pending) => applyNavigation(pending))
+      .catch(() => undefined);
+
+    return () => {
+      cancelled = true;
+      for (const off of unlisteners) off();
+    };
+  }, [applyNavigation, notify]);
+
+  // Poll game connection status while the workspace is loaded
+  const hasAppState = appState !== null;
+  useEffect(() => {
+    if (!hasAppState) return;
+    let cancelled = false;
+    const poll = () => {
+      void api
+        .getGameConnectionStatus()
+        .then((status) => {
+          if (!cancelled) setGameConnection(status);
+        })
+        .catch(() => undefined);
+    };
+    poll();
+    const timer = setInterval(poll, 3000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [hasAppState]);
+
   useEffect(() => {
     const sync = () => {
       const next = resolveThemeMode(theme);
@@ -125,6 +255,43 @@ export function App() {
     mq.addEventListener("change", onChange);
     return () => mq.removeEventListener("change", onChange);
   }, [theme]);
+
+  // Safety poll while backend auto-restore is in Connecting state (max 20s)
+  const isSteamConnecting = appState?.steam_status.auth.state === "Connecting";
+  useEffect(() => {
+    if (!isSteamConnecting) return;
+    let cancelled = false;
+    let ticks = 0;
+    const timer = setInterval(() => {
+      ticks += 1;
+      if (cancelled || ticks > 10) {
+        clearInterval(timer);
+        return;
+      }
+      void api
+        .steamGetStatus()
+        .then((st) => {
+          if (cancelled) return;
+          setAppState((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  steam_status: st,
+                  ipc_status: { ...prev.ipc_status, logged_in: st.logged_in },
+                }
+              : prev
+          );
+          if (st.auth.state !== "Connecting") {
+            clearInterval(timer);
+          }
+        })
+        .catch(() => undefined);
+    }, 2000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [isSteamConnecting]);
 
   // Poll running game timer when active
   useEffect(() => {
@@ -225,6 +392,7 @@ export function App() {
         isPreview={preview}
         gameRunning={Boolean(appState?.running_game.running)}
         steamLoggedIn={Boolean(appState?.steam_status.logged_in)}
+        steamConnecting={appState?.steam_status.auth.state === "Connecting"}
         conflictCount={conflictCount}
       />
 
@@ -253,6 +421,7 @@ export function App() {
               {activePage === "dashboard" && (
                 <DashboardPage
                   state={appState}
+                  gameConnection={gameConnection}
                   busy={busy}
                   onRefresh={() => void refreshAll()}
                   onNavigate={setActivePage}
@@ -287,8 +456,11 @@ export function App() {
                   steamStatus={appState.steam_status}
                   steamInstallPath={appState.config.steam_install_path}
                   onGoToSteam={() => setActivePage("steam")}
+                  onGoToSettings={() => setActivePage("settings")}
                   onAddonsChanged={() => void refreshAll()}
                   onNotify={notify}
+                  focusWorkshopId={workshopFocus?.id ?? null}
+                  focusWorkshopSeq={workshopFocus?.seq ?? 0}
                 />
               )}
               {activePage === "addons" && (
@@ -305,6 +477,7 @@ export function App() {
                 <SettingsPage
                   config={appState.config}
                   ipcStatus={appState.ipc_status}
+                  gameConnection={gameConnection}
                   theme={theme}
                   resolvedTheme={resolvedTheme}
                   onSetTheme={handleSetTheme}

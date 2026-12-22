@@ -130,23 +130,23 @@ pub struct LaunchProfile {
 }
 
 fn default_branch() -> String {
-    "dev".to_string()
+    String::new()
 }
 
 impl Default for LaunchProfile {
     fn default() -> Self {
         Self {
             id: "default".to_string(),
-            name: "Default".to_string(),
-            branch: default_branch(),
-            windowed: true,
+            name: "默认启动（无参数）".to_string(),
+            branch: String::new(),
+            windowed: false,
             noborder: false,
             width: None,
             height: None,
-            novid: true,
-            console: true,
-            condebug: true,
-            nocrashdialog: true,
+            novid: false,
+            console: false,
+            condebug: false,
+            nocrashdialog: false,
             nosteam: false,
             insecure: false,
             nomouse: false,
@@ -272,6 +272,7 @@ mod tests {
         let def = load_config_or_default(&missing).unwrap();
         assert_eq!(def.version, 1);
         assert_eq!(def.profiles.len(), 1);
-        assert_eq!(def.profiles[0].branch, "dev");
+        assert!(def.profiles[0].branch.is_empty());
+        assert!(crate::game::build_launch_args(&def.profiles[0]).is_empty());
     }
 }

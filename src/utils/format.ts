@@ -49,8 +49,8 @@ export function buildLaunchArgs(profile: LaunchProfile): string[] {
   }
   if (profile.windowed) args.push("-windowed");
   if (profile.noborder) args.push("-noborder");
-  if (profile.width > 0) args.push("-w", String(profile.width));
-  if (profile.height > 0) args.push("-h", String(profile.height));
+  if (profile.width !== null && profile.width > 0) args.push("-w", String(profile.width));
+  if (profile.height !== null && profile.height > 0) args.push("-h", String(profile.height));
   if (profile.novid) args.push("-novid");
   if (profile.console) args.push("-console");
   if (profile.condebug) args.push("-condebug");

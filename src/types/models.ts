@@ -16,6 +16,16 @@ export type NavPage =
 
 export type ThemeMode = "system" | "dark" | "light";
 
+export type ProxyMode = "system" | "custom" | "direct";
+
+export interface ProxyTestResult {
+  ok: boolean;
+  status: number | null;
+  latency_ms: number;
+  effective_proxy: string | null;
+  error: string | null;
+}
+
 export type BinaryArch = "AMD64" | "ARM64" | "X86" | "ELF" | "Unknown";
 
 export interface GameInstance {
@@ -33,8 +43,8 @@ export interface LaunchProfile {
   branch: string;
   windowed: boolean;
   noborder: boolean;
-  width: number;
-  height: number;
+  width: number | null;
+  height: number | null;
   novid: boolean;
   console: boolean;
   condebug: boolean;
@@ -57,7 +67,45 @@ export interface AppConfig {
   steam_install_path: string | null;
   theme: ThemeMode;
   developer_mode: boolean;
-  auto_start_ipc: boolean;
+  ipc_auto_start: boolean;
+  close_to_tray: boolean;
+  start_minimized: boolean;
+  auto_start_on_boot: boolean;
+  auto_focus_on_request: boolean;
+  follow_game_launch: boolean;
+  proxy_mode?: ProxyMode;
+  proxy_url?: string | null;
+}
+
+export interface AutostartStatus {
+  supported: boolean;
+  enabled: boolean;
+  registered_command: string | null;
+  current_exe: string | null;
+  exe_matches: boolean;
+}
+
+export interface GameConnectionStatus {
+  connected: boolean;
+  last_seen_at: string | null;
+  client_user_agent: string | null;
+  request_count: number;
+  ipc_running: boolean;
+  ipc_url: string | null;
+}
+
+export interface FollowGameLaunchInfo {
+  exe_path: string;
+  command_line: string;
+  script: string;
+  ipc_json_path: string;
+  start_minimized: boolean;
+  follow_game_launch_enabled: boolean;
+}
+
+export interface NavigatePayload {
+  tab: NavPage | null;
+  workshop_id: string | null;
 }
 
 export interface GameLayout {
@@ -282,6 +330,40 @@ export interface PlayerProfile {
   avatar_data_url: string | null;
   owns_gmod: boolean | null;
   synced_at: string | null;
+}
+
+export type WorkshopBrowseSort =
+  | "trend"
+  | "mostpopular"
+  | "mostrecent"
+  | "toprated"
+  | "mostsubscribed";
+
+export interface WorkshopBrowseQuery {
+  search_text: string | null;
+  sort: WorkshopBrowseSort;
+  tag: string | null;
+  page: number;
+  days: number | null;
+}
+
+export interface WorkshopBrowseItem {
+  id: string;
+  title: string;
+  author: string;
+  author_url: string | null;
+  preview_url: string | null;
+  rating_image_url: string | null;
+  rating_stars: number | null;
+  file_url: string;
+}
+
+export interface WorkshopBrowseResult {
+  page: number;
+  total_pages: number | null;
+  total_items: number | null;
+  items: WorkshopBrowseItem[];
+  source_url: string;
 }
 
 export interface WorkshopItem {

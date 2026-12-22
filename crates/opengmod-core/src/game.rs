@@ -443,6 +443,20 @@ mod tests {
     }
 
     #[test]
+    fn default_launch_profile_produces_no_args() {
+        let profile = LaunchProfile::default();
+        assert!(build_launch_args(&profile).is_empty());
+
+        let zero_dims = LaunchProfile {
+            width: Some(0),
+            height: Some(0),
+            branch: "   ".to_string(),
+            ..LaunchProfile::default()
+        };
+        assert!(build_launch_args(&zero_dims).is_empty());
+    }
+
+    #[test]
     fn launch_args_omits_empty_branch() {
         let profile = LaunchProfile {
             branch: "   ".to_string(),

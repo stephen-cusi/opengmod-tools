@@ -4,12 +4,15 @@ import type {
   AppConfig,
   AppStateSummary,
   AuthTicketResult,
+  AutostartStatus,
   ConflictReport,
   CrashDumpAnalysis,
   CrashDumpEntry,
   DownloadTask,
   DxvkConf,
   DxvkSummary,
+  FollowGameLaunchInfo,
+  GameConnectionStatus,
   GameLayout,
   GmaInfo,
   IpcStatus,
@@ -20,7 +23,9 @@ import type {
   LuaErrorGroup,
   MountCfg,
   MountCfgEntry,
+  NavigatePayload,
   PlayerProfile,
+  ProxyTestResult,
   RunningGameInfo,
   ServerEntry,
   ServerQueryFilter,
@@ -28,6 +33,8 @@ import type {
   SteamGuardKind,
   SteamStatusResponse,
   UiSteamLogEntry,
+  WorkshopBrowseQuery,
+  WorkshopBrowseResult,
   WorkshopCollection,
   WorkshopItem,
 } from "../types/models";
@@ -46,6 +53,7 @@ import {
   MOCK_LUA_ERRORS,
   MOCK_MOUNT_CFG,
   MOCK_SERVERS,
+  MOCK_WORKSHOP_BROWSE_ITEMS,
   MOCK_WORKSHOP_ITEMS,
 } from "./mockData";
 import { buildFullCommandLine } from "../utils/format";
@@ -78,6 +86,8 @@ interface PreviewState {
   steamStatus: SteamStatusResponse;
   profile: PlayerProfile | null;
   ipc: IpcStatus;
+  autostart: AutostartStatus;
+  gameConnection: GameConnectionStatus;
   downloads: DownloadTask[];
   steamLogs: UiSteamLogEntry[];
 }
@@ -134,6 +144,21 @@ const previewState: PreviewState = {
       "GET /v1/servers",
       "POST /v1/auth/ticket",
     ],
+  },
+  autostart: {
+    supported: true,
+    enabled: false,
+    registered_command: null,
+    current_exe: "D:\\srceng\\opengmod-tools.exe",
+    exe_matches: true,
+  },
+  gameConnection: {
+    connected: false,
+    last_seen_at: null,
+    client_user_agent: null,
+    request_count: 0,
+    ipc_running: false,
+    ipc_url: null,
   },
   downloads: [],
   steamLogs: [
@@ -486,8 +511,29 @@ async function previewDispatch(cmd: string, args?: Record<string, unknown>): Pro
     }
     case "steam_parse_workshop_input":
       return parseWorkshopIdsLocal(String(args?.input ?? ""));
+    case "steam_browse_workshop": {
+      const query = (args?.query as WorkshopBrowseQuery | undefined) ?? {
+        search_text: null,
+        sort: "trend",
+        tag: null,
+        page: 1,
+        days: 7,
+      };
+      const search = (query.search_text ?? "").trim().toLowerCase();
+      const filtered = MOCK_WORKSHOP_BROWSE_ITEMS.filter((item) => {
+        if (!search) return true;
+        return `${item.title} ${item.author} ${item.id}`.toLowerCase().includes(search);
+      });
+      const res: WorkshopBrowseResult = {
+        page: Math.max(1, query.page || 1),
+        total_pages: 1,
+        total_items: filtered.length,
+        items: clone(filtered),
+        source_url: "https://steamcommunity.com/workshop/browse/?appid=4000",
+      };
+      return res;
+    }
     case "steam_get_workshop_info": {
-      requirePreviewLogin();
       const id = String(args?.publishedFileId ?? args?.published_file_id ?? args?.id ?? "");
       const known = MOCK_WORKSHOP_ITEMS[id];
       if (known) return clone(known);
@@ -508,7 +554,6 @@ async function previewDispatch(cmd: string, args?: Record<string, unknown>): Pro
       return fallback;
     }
     case "steam_get_collection_info": {
-      requirePreviewLogin();
       const id = String(args?.collectionId ?? args?.collection_id ?? args?.id ?? "");
       const col: WorkshopCollection = clone(MOCK_COLLECTION);
       col.collection_id = id || col.collection_id;
@@ -590,13 +635,92 @@ async function previewDispatch(cmd: string, args?: Record<string, unknown>): Pro
       };
       return clone(previewState.ipc);
     }
+    case "get_autostart_status":
+      return clone(previewState.autostart);
+    case "set_autostart": {
+      const enabled = Boolean(args?.enabled);
+      const startMinimized = Boolean(args?.startMinimized ?? args?.start_minimized);
+      const exe = previewState.autostart.current_exe ?? "D:\\srceng\\opengmod-tools.exe";
+      previewState.autostart = {
+        ...previewState.autostart,
+        supported: true,
+        enabled,
+        registered_command: enabled ? `"${exe}"${startMinimized ? " --silent" : ""}` : null,
+        exe_matches: true,
+      };
+      previewState.config = {
+        ...previewState.config,
+        auto_start_on_boot: enabled,
+        start_minimized: startMinimized,
+      };
+      return clone(previewState.autostart);
+    }
+    case "get_follow_game_launch_info": {
+      const info: FollowGameLaunchInfo = {
+        exe_path: "D:\\srceng\\opengmod-tools.exe",
+        command_line: '"D:\\srceng\\opengmod-tools.exe" --with-game --silent',
+        script:
+          "Start-Process -FilePath 'D:\\srceng\\opengmod-tools.exe' -ArgumentList '--with-game','--silent' -WindowStyle Hidden",
+        ipc_json_path: "%LOCALAPPDATA%\\org.opengmod.tools\\ipc.json",
+        start_minimized: previewState.config.start_minimized,
+        follow_game_launch_enabled: previewState.config.follow_game_launch,
+      };
+      return info;
+    }
+    case "get_game_connection_status": {
+      const status: GameConnectionStatus = {
+        connected: previewState.gameConnection.connected,
+        last_seen_at: previewState.gameConnection.last_seen_at,
+        client_user_agent: previewState.gameConnection.client_user_agent,
+        request_count: previewState.gameConnection.request_count,
+        ipc_running: previewState.ipc.running,
+        ipc_url:
+          previewState.ipc.running && previewState.ipc.bind_addr
+            ? `http://${previewState.ipc.bind_addr}`
+            : null,
+      };
+      previewState.gameConnection = status;
+      return clone(status);
+    }
+    case "take_pending_navigation":
+      return null;
+    case "launch_companion_background": {
+      previewState.ipc = {
+        ...previewState.ipc,
+        running: true,
+        bind_addr: "127.0.0.1:48219",
+        port: 48219,
+        token_preview: "ogm_9f4e...a12c",
+        logged_in: previewState.loggedIn,
+      };
+      return true;
+    }
+    case "get_system_proxy":
+      return null;
+    case "test_proxy": {
+      const mode = previewState.config.proxy_mode ?? "system";
+      const effective =
+        mode === "custom"
+          ? previewState.config.proxy_url || null
+          : mode === "system"
+            ? null
+            : null;
+      const result: ProxyTestResult = {
+        ok: true,
+        status: 200,
+        latency_ms: 142,
+        effective_proxy: effective,
+        error: null,
+      };
+      return result;
+    }
     default:
       throw new Error(`未知命令: ${cmd}`);
   }
 }
 
 // ---------------------------------------------------------------------------
-// Exported typed API covering all 40 exact Tauri commands
+// Exported typed API covering all Tauri commands exposed by the desktop shell
 // ---------------------------------------------------------------------------
 
 export const api = {
@@ -649,6 +773,8 @@ export const api = {
     call<{ path: string | null; synced: boolean }>("steam_sync_profile_vdf"),
   steamParseWorkshopInput: (input: string) =>
     call<string[]>("steam_parse_workshop_input", { input }),
+  steamBrowseWorkshop: (query: WorkshopBrowseQuery) =>
+    call<WorkshopBrowseResult>("steam_browse_workshop", { query }),
   steamGetWorkshopInfo: (publishedFileId: string) =>
     call<WorkshopItem>("steam_get_workshop_info", { publishedFileId }),
   steamGetCollectionInfo: (collectionId: string) =>
@@ -665,4 +791,18 @@ export const api = {
   steamIpcStatus: () => call<IpcStatus>("steam_ipc_status"),
   steamIpcToggle: (enable: boolean) => call<IpcStatus>("steam_ipc_toggle", { enable }),
   steamGetLogs: () => call<UiSteamLogEntry[]>("steam_get_logs"),
+
+  // Background / Autostart / Game connection
+  getAutostartStatus: () => call<AutostartStatus>("get_autostart_status"),
+  setAutostart: (enabled: boolean, startMinimized: boolean) =>
+    call<AutostartStatus>("set_autostart", { enabled, startMinimized }),
+  getFollowGameLaunchInfo: () =>
+    call<FollowGameLaunchInfo>("get_follow_game_launch_info"),
+  getGameConnectionStatus: () =>
+    call<GameConnectionStatus>("get_game_connection_status"),
+  takePendingNavigation: () =>
+    call<NavigatePayload | null>("take_pending_navigation"),
+  launchCompanionBackground: () => call<boolean>("launch_companion_background"),
+  getSystemProxy: () => call<string | null>("get_system_proxy"),
+  testProxy: () => call<ProxyTestResult>("test_proxy"),
 };

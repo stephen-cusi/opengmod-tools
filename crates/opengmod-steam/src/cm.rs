@@ -40,6 +40,7 @@ use crate::auth::{
 use crate::error::{SteamError, SteamGuardKind, SteamResult};
 use crate::log::SteamLogger;
 use crate::profile::{sanitize_personaname, validate_steam_avatar_url};
+use crate::proxy::SharedHttpClient;
 
 const BEGIN_QR_URL: &str =
     "https://api.steampowered.com/IAuthenticationService/BeginAuthSessionViaQR/v1/";
@@ -85,7 +86,7 @@ struct ActiveQrSession {
 /// Real `steam-vent` 0.5 implementation of `SteamAuthBackend`.
 #[derive(Clone)]
 pub struct SteamVentAuthBackend {
-    http: reqwest::Client,
+    shared_http: Arc<RwLock<SharedHttpClient>>,
     guard_store_path: Option<PathBuf>,
     connection: Arc<Mutex<Option<Connection>>>,
     pending_guard: Arc<Mutex<Option<PendingGuardLogin>>>,
@@ -98,7 +99,7 @@ impl SteamVentAuthBackend {
     /// through `opengmod-steam`'s `TokenStorage`).
     pub fn new(http: reqwest::Client) -> Self {
         Self {
-            http,
+            shared_http: Arc::new(RwLock::new(SharedHttpClient::new(http, None))),
             guard_store_path: None,
             connection: Arc::new(Mutex::new(None)),
             pending_guard: Arc::new(Mutex::new(None)),
@@ -110,13 +111,20 @@ impl SteamVentAuthBackend {
     /// Create a backend that also stores Steam Guard machine tokens at `path`.
     pub fn with_guard_store_path(http: reqwest::Client, path: PathBuf) -> Self {
         Self {
-            http,
+            shared_http: Arc::new(RwLock::new(SharedHttpClient::new(http, None))),
             guard_store_path: Some(path),
             connection: Arc::new(Mutex::new(None)),
             pending_guard: Arc::new(Mutex::new(None)),
             qr_sessions: Arc::new(Mutex::new(HashMap::new())),
             logger: Arc::new(RwLock::new(SteamLogger::default())),
         }
+    }
+
+    fn current_http(&self) -> reqwest::Client {
+        self.shared_http
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get()
     }
 
     /// Return a clone of the currently active `steam-vent` CM connection, if any.
@@ -222,7 +230,8 @@ impl SteamVentAuthBackend {
     }
 
     async fn build_session(&self, steamid64: String, account_name: String) -> AccountSession {
-        let (personaname, avatar_url) = fetch_public_profile_fields(&self.http, &steamid64).await;
+        let http = self.current_http();
+        let (personaname, avatar_url) = fetch_public_profile_fields(&http, &steamid64).await;
         self.log(
             "info",
             "profile",
@@ -248,8 +257,8 @@ impl SteamVentAuthBackend {
         let b64 = BASE64_STANDARD.encode(encoded);
         let body = format!("input_protobuf_encoded={}", url_encode_component(&b64));
 
-        let response = self
-            .http
+        let http = self.current_http();
+        let response = http
             .post(url)
             .header(
                 reqwest::header::CONTENT_TYPE,
@@ -331,6 +340,12 @@ impl SteamAuthBackend for SteamVentAuthBackend {
     fn attach_logger(&self, logger: SteamLogger) {
         if let Ok(mut guard) = self.logger.write() {
             *guard = logger;
+        }
+    }
+
+    fn attach_shared_http(&self, shared_http: SharedHttpClient) {
+        if let Ok(mut guard) = self.shared_http.write() {
+            *guard = shared_http;
         }
     }
 
