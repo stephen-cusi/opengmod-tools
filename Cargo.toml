@@ -1,0 +1,31 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/opengmod-core",
+    "crates/opengmod-steam",
+    "crates/opengmod-android-ffi",
+    "src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[profile.release]
+# Fast iterative release profile for local desktop builds.
+panic = "abort"
+codegen-units = 16
+lto = false
+opt-level = 2
+incremental = true
+strip = "debuginfo"
+
+[profile.dist]
+# Maximum size/speed optimization for final distribution builds.
+inherits = "release"
+codegen-units = 1
+lto = "fat"
+opt-level = "s"
+incremental = false
+strip = true

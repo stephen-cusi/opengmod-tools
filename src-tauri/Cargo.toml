@@ -1,0 +1,40 @@
+[package]
+name = "opengmod-tools"
+version = "0.1.0"
+description = "Cross-platform launcher and companion tools for OpenGMod"
+edition = "2021"
+license = "MIT"
+
+[lib]
+name = "opengmod_tools_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+default = []
+# Enable to embed `../dist` into the binary instead of loading `devUrl`.
+custom-protocol = ["tauri/custom-protocol"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+sysinfo = "0.33"
+opengmod-core = { path = "../crates/opengmod-core" }
+opengmod-steam = { path = "../crates/opengmod-steam", features = ["cm-client"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Credentials",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_UI_WindowsAndMessaging",
+] }

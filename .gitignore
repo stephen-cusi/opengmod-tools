@@ -1,0 +1,40 @@
+# Rust / Cargo
+target/
+Cargo.lock
+
+# Node / Frontend
+node_modules/
+dist/
+dist-ssr/
+*.local
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+*.token
+*.key
+*.pem
+secrets/
+credentials.json
+refresh_token*
+steam_tokens*
+steam_guard*
+cookies*
+*.cookie
+
+# Logs & crash artifacts
+*.log
+*.pdb
+*.mdmp
+*.dmp
+dumps/
+dumps_wer/
+
+# OS & editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo

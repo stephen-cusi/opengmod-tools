@@ -1,0 +1,211 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Inter", "Segoe UI Variable", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Mono", "Consolas", ui-monospace, monospace;
+}
+
+:root {
+  color-scheme: light;
+  --bg-app: #f4f6f9;
+  --bg-sidebar: #ebeff4;
+  --bg-surface: #ffffff;
+  --bg-surface-2: #f1f4f8;
+  --bg-surface-hover: #e7ecf2;
+  --bg-input: #ffffff;
+  --border-subtle: #dce2ea;
+  --border-strong: #c5ceda;
+  --text-primary: #141923;
+  --text-secondary: #4e596a;
+  --text-muted: #768396;
+  --accent-primary: #0f76c7;
+  --accent-primary-hover: #0d62a5;
+  --accent-primary-soft: rgba(15, 118, 199, 0.1);
+  --accent-amber: #c96f14;
+  --accent-amber-soft: rgba(201, 111, 20, 0.12);
+  --status-ok: #15803d;
+  --status-ok-soft: rgba(21, 128, 61, 0.11);
+  --status-warn: #b45309;
+  --status-warn-soft: rgba(180, 83, 9, 0.11);
+  --status-err: #be123c;
+  --status-err-soft: rgba(190, 18, 60, 0.1);
+  --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04);
+  --code-bg: #10151d;
+  --code-fg: #d7e0ec;
+}
+
+html.dark {
+  color-scheme: dark;
+  --bg-app: #0d1015;
+  --bg-sidebar: #11151c;
+  --bg-surface: #151a22;
+  --bg-surface-2: #1b212c;
+  --bg-surface-hover: #212936;
+  --bg-input: #0f1319;
+  --border-subtle: rgba(148, 163, 184, 0.14);
+  --border-strong: rgba(148, 163, 184, 0.25);
+  --text-primary: #edf1f7;
+  --text-secondary: #a2aec0;
+  --text-muted: #717f94;
+  --accent-primary: #3b9eff;
+  --accent-primary-hover: #58adff;
+  --accent-primary-soft: rgba(59, 158, 255, 0.14);
+  --accent-amber: #f0973b;
+  --accent-amber-soft: rgba(240, 151, 59, 0.14);
+  --status-ok: #34d399;
+  --status-ok-soft: rgba(52, 211, 153, 0.13);
+  --status-warn: #fbbf24;
+  --status-warn-soft: rgba(251, 191, 36, 0.13);
+  --status-err: #fb7185;
+  --status-err-soft: rgba(251, 113, 133, 0.14);
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.25);
+  --code-bg: #0a0d12;
+  --code-fg: #d5deea;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--bg-app);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+body {
+  font-size: 13px;
+  line-height: 1.5;
+  overflow: hidden;
+}
+
+/* Subtle custom scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-muted);
+}
+
+/* Utility classes wired to theme tokens */
+.surface-card {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-card);
+}
+
+.surface-inset {
+  background-color: var(--bg-surface-2);
+  border: 1px solid var(--border-subtle);
+}
+
+.ui-input {
+  background-color: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  border-radius: 0.5rem;
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.ui-input:focus {
+  outline: none;
+  border-color: var(--accent-primary);
+  box-shadow: 0 0 0 2px var(--accent-primary-soft);
+}
+
+.ui-input::placeholder {
+  color: var(--text-muted);
+}
+
+.btn-primary {
+  background-color: var(--accent-primary);
+  color: #ffffff;
+  border: 1px solid transparent;
+  transition: background-color 140ms ease, opacity 140ms ease, transform 80ms ease;
+}
+
+.btn-primary:hover:not(:disabled) {
+  background-color: var(--accent-primary-hover);
+}
+
+.btn-primary:active:not(:disabled) {
+  transform: translateY(0.5px);
+}
+
+.btn-primary:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.btn-amber {
+  background-color: var(--accent-amber);
+  color: #ffffff;
+  border: 1px solid transparent;
+  transition: filter 140ms ease, opacity 140ms ease;
+}
+
+.btn-amber:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+
+.btn-amber:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.btn-ghost {
+  background-color: transparent;
+  color: var(--text-secondary);
+  border: 1px solid var(--border-subtle);
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.btn-ghost:hover:not(:disabled) {
+  background-color: var(--bg-surface-hover);
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+}
+
+.btn-ghost:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.btn-danger {
+  background-color: var(--status-err-soft);
+  color: var(--status-err);
+  border: 1px solid transparent;
+  transition: filter 140ms ease, border-color 140ms ease;
+}
+
+.btn-danger:hover:not(:disabled) {
+  border-color: var(--status-err);
+}
+
+.code-block {
+  background-color: var(--code-bg);
+  color: var(--code-fg);
+  font-family: var(--font-mono);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
