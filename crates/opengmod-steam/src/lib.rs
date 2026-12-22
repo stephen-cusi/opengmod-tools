@@ -13,6 +13,8 @@ pub mod auth;
 #[cfg(feature = "cm-client")]
 pub mod cm;
 #[cfg(feature = "cm-client")]
+pub mod native;
+#[cfg(feature = "cm-client")]
 pub use cm::SteamVentAuthBackend;
 pub mod error;
 pub mod ipc;
@@ -48,9 +50,9 @@ pub use profile::{
     STEAM_AVATAR_ORIGINS,
 };
 pub use proxy::{
-    build_http_client_with_proxy, normalize_proxy_url, probe_connectivity, redact_proxy_url,
-    resolve_effective_proxy_label, ProxyConfig, ProxyMode, ProxyTestResult, SharedHttpClient,
-    DEFAULT_CONNECTIVITY_TEST_URL,
+    build_http_client_with_proxy, format_error_chain, normalize_proxy_url, probe_connectivity,
+    redact_proxy_url, resolve_effective_proxy_label, ProxyConfig, ProxyMode, ProxyProvider,
+    ProxyTestResult, SharedHttpClient, DEFAULT_CONNECTIVITY_TEST_URL,
 };
 pub use servers::{
     AuthTicketResult, ServerClient, ServerEntry, ServerQueryBackend, ServerQueryFilter,
@@ -128,6 +130,7 @@ impl SteamService {
     ) -> SteamResult<Self> {
         let logger = SteamLogger::default();
         let shared_http = SharedHttpClient::new(http, None);
+        shared_http.attach_logger(logger.clone());
         auth_backend.attach_logger(logger.clone());
         auth_backend.attach_shared_http(shared_http.clone());
         let auth = AuthGate::new();
@@ -137,6 +140,17 @@ impl SteamService {
             workshop_backend,
             logger.clone(),
         );
+        #[cfg(feature = "cm-client")]
+        {
+            let auth_for_cm = auth_backend.clone();
+            workshop.set_cm_provider(Arc::new(move || -> crate::auth::BoxFuture<
+                'static,
+                Option<steam_vent::Connection>,
+            > {
+                let backend = auth_for_cm.clone();
+                Box::pin(async move { backend.cm_connection().await })
+            }));
+        }
         let servers = ServerClient::new(auth.clone(), server_backend);
         logger.info(
             "service",
@@ -157,6 +171,13 @@ impl SteamService {
         })
     }
 
+    /// Register a dynamic OS system-proxy provider so toggling the system proxy
+    /// at runtime takes effect automatically in `ProxyMode::System`.
+    pub fn set_system_proxy_provider(&self, provider: ProxyProvider) {
+        self.shared_http.set_system_proxy_provider(provider);
+        self.shared_http.refresh_system_proxy_now();
+    }
+
     /// Hot-swap the outgoing HTTP proxy configuration used by Workshop, profile,
     /// and auth Web API requests. Returns the redacted effective proxy URL, if any.
     pub fn set_proxy_config(
@@ -164,9 +185,7 @@ impl SteamService {
         config: &ProxyConfig,
         system_proxy: Option<&str>,
     ) -> SteamResult<Option<String>> {
-        let client = build_http_client_with_proxy(config, system_proxy)?;
-        let effective = resolve_effective_proxy_label(config, system_proxy)?;
-        self.shared_http.replace(client, effective.clone());
+        let effective = self.shared_http.set_config(config, system_proxy)?;
         self.logger.info(
             "proxy",
             format!(
@@ -512,6 +531,19 @@ impl SteamService {
 
     pub fn cancel_download(&self, task_id: &str) -> SteamResult<DownloadTask> {
         self.workshop.cancel_download(task_id)
+    }
+
+    pub fn remove_download(&self, task_id: &str) -> SteamResult<DownloadTask> {
+        self.workshop.remove_download(task_id)
+    }
+
+    pub fn clear_finished_downloads(&self) -> usize {
+        self.workshop.clear_finished_downloads()
+    }
+
+    /// Retry a `Failed` or `Cancelled` download task (account-gated).
+    pub fn retry_download(&self, task_id: &str) -> SteamResult<DownloadTask> {
+        self.workshop.retry_download(task_id)
     }
 
     /// Query community game servers (account-gated).

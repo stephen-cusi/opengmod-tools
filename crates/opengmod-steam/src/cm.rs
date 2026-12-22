@@ -40,7 +40,7 @@ use crate::auth::{
 use crate::error::{SteamError, SteamGuardKind, SteamResult};
 use crate::log::SteamLogger;
 use crate::profile::{sanitize_personaname, validate_steam_avatar_url};
-use crate::proxy::SharedHttpClient;
+use crate::proxy::{format_error_chain, SharedHttpClient};
 
 const BEGIN_QR_URL: &str =
     "https://api.steampowered.com/IAuthenticationService/BeginAuthSessionViaQR/v1/";
@@ -268,8 +268,9 @@ impl SteamVentAuthBackend {
             .send()
             .await
             .map_err(|err| {
-                self.log("error", scope, format!("HTTP request failed: {err}"));
-                SteamError::Network(err.to_string())
+                let detail = format_error_chain(&err);
+                self.log("error", scope, format!("HTTP request failed: {detail}"));
+                SteamError::Network(detail)
             })?;
 
         let status = response.status().as_u16();
@@ -296,8 +297,9 @@ impl SteamVentAuthBackend {
         }
 
         let bytes = response.bytes().await.map_err(|err| {
-            self.log("error", scope, format!("failed reading HTTP body: {err}"));
-            SteamError::Network(err.to_string())
+            let detail = format_error_chain(&err);
+            self.log("error", scope, format!("failed reading HTTP body: {detail}"));
+            SteamError::Network(detail)
         })?;
 
         self.log(
@@ -335,6 +337,11 @@ impl SteamVentAuthBackend {
 impl SteamAuthBackend for SteamVentAuthBackend {
     fn name(&self) -> &str {
         "steam-vent-0.5"
+    }
+
+    #[cfg(feature = "cm-client")]
+    fn cm_connection<'a>(&'a self) -> BoxFuture<'a, Option<Connection>> {
+        Box::pin(async move { self.current_connection().await })
     }
 
     fn attach_logger(&self, logger: SteamLogger) {

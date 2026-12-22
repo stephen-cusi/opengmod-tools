@@ -10,6 +10,33 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{SteamError, SteamResult};
+use crate::log::SteamLogger;
+
+/// Dynamic provider returning the current OS system proxy URL, if enabled.
+pub type ProxyProvider = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
+const SYSTEM_PROXY_REFRESH_COOLDOWN: Duration = Duration::from_secs(1);
+
+/// Format an error together with its full `source()` cause chain.
+///
+/// Useful for turning opaque `reqwest` messages (`error sending request for url (...)`)
+/// into actionable diagnostics (`connect timed out`, `connection refused`, etc.).
+pub fn format_error_chain(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = current {
+        let msg = e.to_string();
+        if !msg.is_empty() && parts.last().is_none_or(|prev| prev != &msg) {
+            parts.push(msg);
+        }
+        current = e.source();
+    }
+    if parts.is_empty() {
+        "unknown error".to_owned()
+    } else {
+        parts.join(": ")
+    }
+}
 
 /// Default Steam Workshop URL used for connectivity testing.
 pub const DEFAULT_CONNECTIVITY_TEST_URL: &str =
@@ -54,33 +81,200 @@ pub struct ProxyTestResult {
     pub error: Option<String>,
 }
 
+struct SharedHttpState {
+    client: reqwest::Client,
+    config: ProxyConfig,
+    effective_proxy: Option<String>,
+    applied_system_proxy: Option<String>,
+    system_proxy_provider: Option<ProxyProvider>,
+    last_refresh_check: Option<Instant>,
+    logger: Option<SteamLogger>,
+}
+
 /// Thread-safe hot-swappable holder for the active `reqwest::Client` and its
 /// redacted effective proxy description.
+///
+/// When `ProxyMode::System` is active and a `ProxyProvider` is attached,
+/// calling `get()` or `effective_proxy()` automatically detects OS proxy
+/// toggles (throttled to at most once per second) and swaps the client.
 #[derive(Clone)]
 pub struct SharedHttpClient {
-    inner: Arc<RwLock<(reqwest::Client, Option<String>)>>,
+    inner: Arc<RwLock<SharedHttpState>>,
 }
 
 impl SharedHttpClient {
     pub fn new(client: reqwest::Client, effective_proxy: Option<String>) -> Self {
         Self {
-            inner: Arc::new(RwLock::new((client, effective_proxy))),
+            inner: Arc::new(RwLock::new(SharedHttpState {
+                client,
+                config: ProxyConfig::default(),
+                effective_proxy: effective_proxy.clone(),
+                applied_system_proxy: effective_proxy,
+                system_proxy_provider: None,
+                last_refresh_check: None,
+                logger: None,
+            })),
         }
     }
 
+    /// Attach a redacted logger for recording dynamic system-proxy changes.
+    pub fn attach_logger(&self, logger: SteamLogger) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.logger = Some(logger);
+    }
+
+    /// Register a dynamic OS system-proxy provider consulted in `ProxyMode::System`.
+    pub fn set_system_proxy_provider(&self, provider: ProxyProvider) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.system_proxy_provider = Some(provider);
+        guard.last_refresh_check = None;
+    }
+
+    /// Force an immediate system-proxy check when in `ProxyMode::System`.
+    pub fn refresh_system_proxy_now(&self) {
+        {
+            let mut guard = self
+                .inner
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.last_refresh_check = None;
+        }
+        self.refresh_if_system();
+    }
+
+    fn refresh_if_system(&self) {
+        let (provider, prev_raw, prev_effective, logger) = {
+            let mut guard = self
+                .inner
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.config.mode != ProxyMode::System {
+                return;
+            }
+            let Some(provider) = guard.system_proxy_provider.clone() else {
+                return;
+            };
+            let now = Instant::now();
+            if guard
+                .last_refresh_check
+                .is_some_and(|last| now.duration_since(last) < SYSTEM_PROXY_REFRESH_COOLDOWN)
+            {
+                return;
+            }
+            guard.last_refresh_check = Some(now);
+            (
+                provider,
+                guard.applied_system_proxy.clone(),
+                guard.effective_proxy.clone(),
+                guard.logger.clone(),
+            )
+        };
+
+        // Call OS provider outside any lock to avoid deadlocks or contention.
+        let next_raw = provider()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        if next_raw == prev_raw {
+            return;
+        }
+
+        let cfg = ProxyConfig {
+            mode: ProxyMode::System,
+            url: None,
+        };
+        let new_client = match build_http_client_with_proxy(&cfg, next_raw.as_deref()) {
+            Ok(c) => c,
+            Err(err) => {
+                if let Some(log) = logger {
+                    log.warn(
+                        "proxy",
+                        format!("failed to apply detected system proxy change: {err}"),
+                    );
+                }
+                return;
+            }
+        };
+        let new_effective = resolve_effective_proxy_label(&cfg, next_raw.as_deref())
+            .ok()
+            .flatten();
+
+        let swapped = {
+            let mut guard = self
+                .inner
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.config.mode == ProxyMode::System {
+                guard.client = new_client;
+                guard.effective_proxy = new_effective.clone();
+                guard.applied_system_proxy = next_raw;
+                true
+            } else {
+                false
+            }
+        };
+
+        if swapped {
+            if let Some(log) = logger {
+                log.info(
+                    "proxy",
+                    format!(
+                        "system proxy changed ({} -> {})",
+                        prev_effective.as_deref().unwrap_or("direct"),
+                        new_effective.as_deref().unwrap_or("direct")
+                    ),
+                );
+            }
+        }
+    }
+
+    pub fn set_config(
+        &self,
+        config: &ProxyConfig,
+        system_proxy: Option<&str>,
+    ) -> SteamResult<Option<String>> {
+        let client = build_http_client_with_proxy(config, system_proxy)?;
+        let effective = resolve_effective_proxy_label(config, system_proxy)?;
+        let applied_sys = if config.mode == ProxyMode::System {
+            system_proxy
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        } else {
+            None
+        };
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.client = client;
+        guard.config = config.clone();
+        guard.effective_proxy = effective.clone();
+        guard.applied_system_proxy = applied_sys;
+        guard.last_refresh_check = Some(Instant::now());
+        Ok(effective)
+    }
+
     pub fn get(&self) -> reqwest::Client {
+        self.refresh_if_system();
         self.inner
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .0
+            .client
             .clone()
     }
 
     pub fn effective_proxy(&self) -> Option<String> {
+        self.refresh_if_system();
         self.inner
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .1
+            .effective_proxy
             .clone()
     }
 
@@ -89,7 +283,8 @@ impl SharedHttpClient {
             .inner
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard = (client, effective_proxy);
+        guard.client = client;
+        guard.effective_proxy = effective_proxy;
     }
 }
 
@@ -312,7 +507,7 @@ pub fn build_http_client_with_proxy(
 
     builder
         .build()
-        .map_err(|err| SteamError::Network(err.to_string()))
+        .map_err(|err| SteamError::Network(format_error_chain(&err)))
 }
 
 /// Execute a short connectivity probe using the provided client.
@@ -359,7 +554,7 @@ pub async fn probe_connectivity(
             status: None,
             latency_ms,
             effective_proxy,
-            error: Some(err.to_string()),
+            error: Some(format_error_chain(&err)),
         },
     }
 }

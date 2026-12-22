@@ -27,7 +27,8 @@ use opengmod_steam::{
     DownloadStatus as SteamDownloadStatus, DownloadTask as SteamDownloadTask, ProxyConfig,
     ProxyMode, ProxyTestResult, ServerQueryFilter as SteamServerQueryFilter, SteamError,
     SteamGuardKind, SteamLogEntry, UiFocusRequest, WorkshopBrowseQuery, WorkshopBrowseSort,
-    DEFAULT_CONNECTIVITY_TEST_URL, PROFILE_VDF_FILENAME, VAC_SUPPORTED, VAC_UNSUPPORTED_REASON,
+    DEFAULT_CONNECTIVITY_TEST_URL, GARRYSMOD_APP_ID, PROFILE_VDF_FILENAME, VAC_SUPPORTED,
+    VAC_UNSUPPORTED_REASON,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -872,26 +873,23 @@ async fn build_ipc_status(state: &AppState) -> UiIpcStatus {
 }
 
 fn map_download_task(task: SteamDownloadTask) -> UiDownloadTask {
-    let (status, downloaded_bytes, total_bytes, target_path, error) = match task.status {
-        SteamDownloadStatus::Queued => ("Queued".to_string(), 0, 0, Some(task.output_dir.clone()), None),
-        SteamDownloadStatus::Downloading {
-            bytes_downloaded,
-            total_bytes,
-        } => (
-            "Downloading".to_string(),
-            bytes_downloaded,
-            total_bytes,
-            Some(task.output_dir.clone()),
-            None,
-        ),
+    let downloaded_bytes = task.bytes_downloaded;
+    let total_bytes = task.total_bytes;
+    let (status, target_path, error) = match task.status {
+        SteamDownloadStatus::Queued => {
+            ("Queued".to_string(), Some(task.output_dir.clone()), None)
+        }
+        SteamDownloadStatus::Downloading { .. } => {
+            ("Downloading".to_string(), Some(task.output_dir.clone()), None)
+        }
         SteamDownloadStatus::Completed { output_path } => {
-            ("Completed".to_string(), 0, 0, Some(output_path), None)
+            ("Completed".to_string(), Some(output_path), None)
         }
         SteamDownloadStatus::Failed { error } => {
-            ("Failed".to_string(), 0, 0, Some(task.output_dir.clone()), Some(error))
+            ("Failed".to_string(), Some(task.output_dir.clone()), Some(error))
         }
         SteamDownloadStatus::Cancelled => {
-            ("Cancelled".to_string(), 0, 0, Some(task.output_dir.clone()), None)
+            ("Cancelled".to_string(), Some(task.output_dir.clone()), None)
         }
     };
     UiDownloadTask {
@@ -1583,11 +1581,7 @@ pub fn create_workshop_junction(
     }
 
     let (root, _) = active_root_and_game_dir(&state)?;
-    let target = root
-        .join("content")
-        .join("workshop")
-        .join("garrysmod")
-        .join(trimmed_id);
+    let target = workshop_content_dir(&root).join(trimmed_id);
 
     state
         .link_ops
@@ -2146,67 +2140,11 @@ pub async fn steam_get_collection_info(
     })
 }
 
-fn detect_steamcmd_path(cfg: &UiAppConfig, game_root: &Path) -> Option<PathBuf> {
-    if let Some(sp) = cfg.steam_install_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let p = Path::new(sp);
-        if p.is_file()
-            && p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.eq_ignore_ascii_case("steamcmd.exe") || n == "steamcmd")
-        {
-            return Some(p.to_path_buf());
-        }
-        for name in ["steamcmd.exe", "steamcmd"] {
-            let cand = p.join(name);
-            if cand.is_file() {
-                return Some(cand);
-            }
-        }
-    }
-
-    let manifest = game_root.join("steamapps").join("appmanifest_4000.acf");
-    if let Ok(text) = std::fs::read_to_string(&manifest) {
-        for line in text.lines() {
-            let lower = line.to_ascii_lowercase();
-            if lower.contains("launcherpath") {
-                let parts: Vec<&str> = line.split('"').collect();
-                if parts.len() >= 4 {
-                    let lp = parts[3].replace("\\\\", "\\");
-                    let p = Path::new(&lp);
-                    if p.is_file() {
-                        return Some(p.to_path_buf());
-                    }
-                    let cand = p.join("steamcmd.exe");
-                    if cand.is_file() {
-                        return Some(cand);
-                    }
-                }
-            }
-        }
-    }
-
-    for fixed in [
-        r"C:\Users\12\Downloads\steamcmd\steamcmd.exe",
-        r"D:\srceng\steamcmd\steamcmd.exe",
-        r"C:\steamcmd\steamcmd.exe",
-    ] {
-        let p = Path::new(fixed);
-        if p.is_file() {
-            return Some(p.to_path_buf());
-        }
-    }
-
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            for name in ["steamcmd.exe", "steamcmd"] {
-                let cand = dir.join(name);
-                if cand.is_file() {
-                    return Some(cand);
-                }
-            }
-        }
-    }
-    None
+/// Directory that holds Workshop item folders: `<root>/content/workshop/<appid>`.
+fn workshop_content_dir(root: &Path) -> PathBuf {
+    root.join("content")
+        .join("workshop")
+        .join(GARRYSMOD_APP_ID.to_string())
 }
 
 #[tauri::command]
@@ -2214,15 +2152,8 @@ pub async fn steam_enqueue_download(
     state: State<'_, AppState>,
     ids: Vec<String>,
 ) -> Result<Vec<UiDownloadTask>, String> {
-    let cfg = state
-        .config
-        .read()
-        .map_err(|_| "配置锁已损坏".to_string())?
-        .clone();
     let (root, _) = active_root_and_game_dir(&state)?;
-    let tool = detect_steamcmd_path(&cfg, &root);
-    state.steam.set_external_tool_path(tool);
-    let out_base = root.join("content").join("workshop").join("garrysmod");
+    let out_base = workshop_content_dir(&root);
     let mut created = Vec::new();
     for raw_id in ids {
         let id = raw_id
@@ -2258,6 +2189,99 @@ pub fn steam_cancel_download(
         .steam
         .cancel_download(&task_id)
         .map_err(format_steam_error)?;
+    persist_steam_logs_best_effort(&state, &state.steam.logs());
+    Ok(state
+        .steam
+        .list_downloads()
+        .into_iter()
+        .map(map_download_task)
+        .collect())
+}
+
+fn safe_delete_workshop_dir(
+    game_root: &Path,
+    target: &Path,
+    workshop_id: u64,
+    link_ops: &dyn FileLinkOps,
+) -> Result<(), String> {
+    if !target.exists() {
+        return Ok(());
+    }
+    if link_ops.is_link(target).unwrap_or(false) {
+        return Err("拒绝删除符号链接或目录联接目标".to_string());
+    }
+    let dir_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    let expected_name = workshop_id.to_string();
+    if dir_name.is_empty()
+        || !dir_name.bytes().all(|b| b.is_ascii_digit())
+        || dir_name != expected_name
+    {
+        return Err(format!("拒绝删除非工坊数字目录: {}", target.display()));
+    }
+    let content_root = game_root.join("content");
+    let canon_content = std::fs::canonicalize(&content_root)
+        .map_err(|e| format!("无法定位 content 目录: {e}"))?;
+    let canon_target = std::fs::canonicalize(target)
+        .map_err(|e| format!("无法解析目标目录: {e}"))?;
+    if !canon_target.starts_with(&canon_content) || canon_target == canon_content {
+        return Err("拒绝删除游戏 content/ 目录以外的路径".to_string());
+    }
+    if !canon_target.is_dir() {
+        return Err("目标不是目录".to_string());
+    }
+    std::fs::remove_dir_all(&canon_target).map_err(|e| format!("清理文件失败: {e}"))
+}
+
+#[tauri::command]
+pub fn steam_remove_download(
+    state: State<'_, AppState>,
+    task_id: String,
+    delete_files: bool,
+) -> Result<Vec<UiDownloadTask>, String> {
+    let removed = state
+        .steam
+        .remove_download(&task_id)
+        .map_err(format_steam_error)?;
+    if delete_files {
+        let (root, _) = active_root_and_game_dir(&state)?;
+        let target = PathBuf::from(&removed.output_dir);
+        safe_delete_workshop_dir(&root, &target, removed.workshop_id, state.link_ops.as_ref())?;
+    }
+    persist_steam_logs_best_effort(&state, &state.steam.logs());
+    Ok(state
+        .steam
+        .list_downloads()
+        .into_iter()
+        .map(map_download_task)
+        .collect())
+}
+
+#[tauri::command]
+pub fn steam_clear_finished_downloads(
+    state: State<'_, AppState>,
+) -> Result<Vec<UiDownloadTask>, String> {
+    state.steam.clear_finished_downloads();
+    Ok(state
+        .steam
+        .list_downloads()
+        .into_iter()
+        .map(map_download_task)
+        .collect())
+}
+
+#[tauri::command]
+pub async fn steam_retry_download(
+    state: State<'_, AppState>,
+    task_id: String,
+) -> Result<Vec<UiDownloadTask>, String> {
+    state
+        .steam
+        .retry_download(&task_id)
+        .map_err(format_steam_error)?;
+    persist_steam_logs_best_effort(&state, &state.steam.logs());
     Ok(state
         .steam
         .list_downloads()

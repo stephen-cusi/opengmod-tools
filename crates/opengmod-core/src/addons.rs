@@ -456,7 +456,10 @@ fn scan_content_dir(
     }
 }
 
-/// Scans `garrysmod/addons`, `content/garrysmod`, and `content/workshop/garrysmod`.
+/// Scans `garrysmod/addons`, `content/garrysmod`, and `content/workshop/<appid>`.
+///
+/// The legacy `content/workshop/garrysmod` layout is still scanned; when the
+/// same Workshop ID exists in both layouts the `<appid>` directory wins.
 pub fn scan_all_addons(root: &Path, link_ops: &dyn FileLinkOps) -> CoreResult<Vec<AddonEntry>> {
     if !root.exists() {
         return Err(CoreError::NotFound(root.to_path_buf()));
@@ -478,14 +481,62 @@ pub fn scan_all_addons(root: &Path, link_ops: &dyn FileLinkOps) -> CoreResult<Ve
         link_ops,
         &mut entries,
     );
+    let workshop_root = root.join("content").join("workshop");
+    let mut appid_entries = Vec::new();
+    let mut appid_dirs: Vec<(String, PathBuf)> = fs::read_dir(&workshop_root)
+        .map(|rd| {
+            rd.flatten()
+                .filter_map(|entry| {
+                    let path = entry.path();
+                    if !path.is_dir() {
+                        return None;
+                    }
+                    let name = path.file_name()?.to_str()?.to_string();
+                    if !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()) {
+                        Some((name, path))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    appid_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+    for (appid, dir) in &appid_dirs {
+        let prefix = if appid == "4000" {
+            "workshop".to_string()
+        } else {
+            format!("workshop:{appid}")
+        };
+        scan_content_dir(
+            dir,
+            AddonSource::ContentWorkshop,
+            &prefix,
+            &nomount_set,
+            link_ops,
+            &mut appid_entries,
+        );
+    }
+
+    // Legacy layout kept for junctions and downloads created by older builds.
+    let mut legacy_entries = Vec::new();
     scan_content_dir(
-        &root.join("content").join("workshop").join("garrysmod"),
+        &workshop_root.join("garrysmod"),
         AddonSource::ContentWorkshop,
         "workshop",
         &nomount_set,
         link_ops,
-        &mut entries,
+        &mut legacy_entries,
     );
+    let appid_ids: BTreeSet<String> = appid_entries
+        .iter()
+        .filter_map(|entry| entry.workshop_id.clone())
+        .collect();
+    entries.extend(appid_entries);
+    entries.extend(legacy_entries.into_iter().filter(|entry| match &entry.workshop_id {
+        Some(id) => !appid_ids.contains(id),
+        None => true,
+    }));
 
     entries.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
     Ok(entries)
@@ -619,6 +670,81 @@ mod tests {
         }
         buf.extend_from_slice(&0u32.to_le_bytes());
         buf
+    }
+
+    #[test]
+    fn scans_appid_workshop_layout_and_prefers_it_over_legacy() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+
+        fs::create_dir_all(root.join("content/workshop/4000/777")).unwrap();
+        fs::write(
+            root.join("content/workshop/4000/777/gmpublisher.gma"),
+            make_gma_bytes("Appid Layout", &["lua/autorun/appid.lua"]),
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("content/workshop/garrysmod/777")).unwrap();
+        fs::write(
+            root.join("content/workshop/garrysmod/777/777.gma"),
+            make_gma_bytes("Legacy Layout", &["lua/autorun/legacy.lua"]),
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("content/workshop/garrysmod/999")).unwrap();
+        fs::write(
+            root.join("content/workshop/garrysmod/999/999.gma"),
+            make_gma_bytes("Legacy Only", &["models/legacy.mdl"]),
+        )
+        .unwrap();
+
+        let entries = scan_all_addons(root, &DefaultFsOps).unwrap();
+        let workshop: Vec<&AddonEntry> = entries
+            .iter()
+            .filter(|e| e.source == AddonSource::ContentWorkshop)
+            .collect();
+
+        // The `<appid>` copy wins and the legacy-only item is still discovered.
+        assert_eq!(workshop.len(), 2);
+        let seven = workshop
+            .iter()
+            .find(|e| e.workshop_id.as_deref() == Some("777"))
+            .unwrap();
+        assert!(seven.path.to_string_lossy().contains("4000"));
+        assert!(workshop
+            .iter()
+            .any(|e| e.workshop_id.as_deref() == Some("999")));
+    }
+
+    #[test]
+    fn disambiguates_duplicate_wsid_across_multiple_appid_dirs() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+
+        fs::create_dir_all(root.join("content/workshop/4000/555")).unwrap();
+        fs::write(
+            root.join("content/workshop/4000/555/555.gma"),
+            make_gma_bytes("GMod Item", &["lua/autorun/gmod.lua"]),
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("content/workshop/240/555")).unwrap();
+        fs::write(
+            root.join("content/workshop/240/555/555.gma"),
+            make_gma_bytes("Other App Item", &["lua/autorun/other.lua"]),
+        )
+        .unwrap();
+        // Stray numeric file under content/workshop must be ignored cleanly.
+        fs::write(root.join("content/workshop/12345"), b"not a dir").unwrap();
+
+        let entries = scan_all_addons(root, &DefaultFsOps).unwrap();
+        assert_eq!(entries.len(), 2);
+
+        let ids: BTreeSet<&str> = entries.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains("workshop:555"));
+        assert!(ids.contains("workshop:240:555"));
+
+        let report = detect_conflicts(&entries);
+        assert_eq!(report.duplicate_workshop_ids.len(), 1);
+        assert_eq!(report.duplicate_workshop_ids[0].workshop_id, "555");
     }
 
     #[test]

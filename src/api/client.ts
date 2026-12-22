@@ -590,6 +590,34 @@ async function previewDispatch(cmd: string, args?: Record<string, unknown>): Pro
       }
       return clone(previewState.downloads);
     }
+    case "steam_remove_download": {
+      const taskId = String(args?.taskId ?? args?.task_id ?? args?.id ?? "");
+      previewState.downloads = previewState.downloads.filter((d) => d.id !== taskId);
+      return clone(previewState.downloads);
+    }
+    case "steam_clear_finished_downloads": {
+      previewState.downloads = previewState.downloads.filter(
+        (d) =>
+          d.status === "Queued" ||
+          d.status === "FetchingMetadata" ||
+          d.status === "Downloading" ||
+          d.status === "Extracting"
+      );
+      return clone(previewState.downloads);
+    }
+    case "steam_retry_download": {
+      const taskId = String(args?.taskId ?? args?.task_id ?? args?.id ?? "");
+      const target = previewState.downloads.find((d) => d.id === taskId);
+      if (!target) throw new Error(`未找到下载任务: ${taskId}`);
+      if (target.status !== "Failed" && target.status !== "Cancelled") {
+        throw new Error("仅失败或已取消的任务支持重试");
+      }
+      target.status = "Queued";
+      target.progress = 0;
+      target.downloaded_bytes = 0;
+      target.error = null;
+      return clone(previewState.downloads);
+    }
     case "steam_query_servers": {
       requirePreviewLogin();
       const filter = (args?.filter as ServerQueryFilter | undefined) ?? {};
@@ -784,6 +812,12 @@ export const api = {
   steamListDownloads: () => call<DownloadTask[]>("steam_list_downloads"),
   steamCancelDownload: (taskId: string) =>
     call<DownloadTask[]>("steam_cancel_download", { taskId }),
+  steamRemoveDownload: (taskId: string, deleteFiles = false) =>
+    call<DownloadTask[]>("steam_remove_download", { taskId, deleteFiles }),
+  steamClearFinishedDownloads: () =>
+    call<DownloadTask[]>("steam_clear_finished_downloads"),
+  steamRetryDownload: (taskId: string) =>
+    call<DownloadTask[]>("steam_retry_download", { taskId }),
   steamQueryServers: (filter: ServerQueryFilter) =>
     call<ServerEntry[]>("steam_query_servers", { filter }),
   steamRequestAuthTicket: (serverAddr?: string) =>

@@ -31,6 +31,12 @@ pub enum SteamError {
     #[error("network error: {0}")]
     Network(String),
 
+    #[error("Steam rejected the request: {0}")]
+    Denied(String),
+
+    #[error("Steam CM connection is unavailable: {0}")]
+    CmUnavailable(String),
+
     #[error("protocol error: {0}")]
     Protocol(String),
 
@@ -66,6 +72,8 @@ impl SteamError {
             Self::InvalidState(_) => "invalid_state",
             Self::InvalidInput(_) => "invalid_input",
             Self::Network(_) => "network_error",
+            Self::Denied(_) => "steam_denied",
+            Self::CmUnavailable(_) => "cm_unavailable",
             Self::Protocol(_) => "protocol_error",
             Self::NotFound(_) => "not_found",
             Self::Unsupported(_) => "unsupported",

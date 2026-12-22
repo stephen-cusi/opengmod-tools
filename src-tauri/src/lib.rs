@@ -520,6 +520,7 @@ pub fn run() {
                 http,
             )
             .expect("failed to initialize SteamService");
+            steam.set_system_proxy_provider(Arc::new(platform_win::read_system_proxy));
 
             let state = AppState {
                 config_path,
@@ -731,6 +732,9 @@ pub fn run() {
             commands::steam_enqueue_download,
             commands::steam_list_downloads,
             commands::steam_cancel_download,
+            commands::steam_remove_download,
+            commands::steam_clear_finished_downloads,
+            commands::steam_retry_download,
             commands::steam_query_servers,
             commands::steam_request_auth_ticket,
             commands::steam_ipc_status,

@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::auth::{AuthGate, BoxFuture, GARRYSMOD_APP_ID};
 use crate::error::{SteamError, SteamResult};
 use crate::log::SteamLogger;
-use crate::proxy::SharedHttpClient;
+use crate::proxy::{format_error_chain, SharedHttpClient};
 
 const PUBLISHED_FILE_DETAILS_URL: &str =
     "https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/";
@@ -170,6 +170,9 @@ pub struct WorkshopItem {
     pub preview_url: Option<String>,
     #[serde(default)]
     pub file_url: Option<String>,
+    /// Depot manifest id (`hcontent_file`) for native CM/CDN downloads.
+    #[serde(default)]
+    pub hcontent_file: u64,
     pub tags: Vec<String>,
     pub required_items: Vec<u64>,
     pub consumer_app_id: Option<u32>,
@@ -219,8 +222,40 @@ pub struct DownloadTask {
     pub output_dir: String,
     pub status: DownloadStatus,
     pub progress_percent: f32,
+    /// Bytes transferred so far, kept for every lifecycle state.
+    pub bytes_downloaded: u64,
+    /// Total payload size in bytes, `0` while unknown.
+    pub total_bytes: u64,
     pub created_at_epoch_ms: u64,
     pub updated_at_epoch_ms: u64,
+}
+
+/// Best-effort recursive byte size of a downloaded payload path.
+fn measure_path_bytes(path: &Path) -> u64 {
+    measure_path_bytes_depth(path, 0)
+}
+
+fn measure_path_bytes_depth(path: &Path, depth: u32) -> u64 {
+    if depth > 16 {
+        return 0;
+    }
+    let Ok(meta) = std::fs::metadata(path) else {
+        return 0;
+    };
+    if meta.is_file() {
+        return meta.len();
+    }
+    if !meta.is_dir() {
+        return 0;
+    }
+    let Ok(rd) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in rd.flatten() {
+        total = total.saturating_add(measure_path_bytes_depth(&entry.path(), depth + 1));
+    }
+    total
 }
 
 fn now_epoch_ms() -> u64 {
@@ -308,15 +343,37 @@ impl WorkshopBackend for NativeCdnBackend {
 
     fn download<'a>(
         &'a self,
-        _workshop_id: u64,
-        _output_dir: &'a Path,
-        _progress: mpsc::Sender<DownloadProgress>,
-        _cancel: watch::Receiver<bool>,
+        workshop_id: u64,
+        output_dir: &'a Path,
+        progress: mpsc::Sender<DownloadProgress>,
+        cancel: watch::Receiver<bool>,
     ) -> BoxFuture<'a, SteamResult<PathBuf>> {
-        Box::pin(async {
-            Err(SteamError::NotImplemented(
-                "native Steam CDN chunk download requires an authenticated CM session with depot decryption keys (enable feature `cm-client` or configure an ExternalToolBackend)".into(),
-            ))
+        Box::pin(async move {
+            #[cfg(feature = "cm-client")]
+            {
+                let http = crate::build_http_client()?;
+                let runtime = crate::native::NativeDownloadRuntime::new(
+                    SharedHttpClient::new(http.clone(), None),
+                    SteamLogger::default(),
+                    Arc::new(RwLock::new(Some(crate::native::anonymous_cm_provider()))),
+                );
+                let details = fetch_published_file_details(&http, workshop_id).await?;
+                crate::native::download_native_workshop_item(
+                    &runtime,
+                    &details,
+                    output_dir,
+                    progress,
+                    cancel,
+                )
+                .await
+            }
+            #[cfg(not(feature = "cm-client"))]
+            {
+                let _ = (workshop_id, output_dir, progress, cancel);
+                Err(SteamError::NotImplemented(
+                    "native Steam CDN download requires feature `cm-client`".into(),
+                ))
+            }
         })
     }
 }
@@ -477,6 +534,9 @@ impl WorkshopBackend for ExternalToolBackend {
                 };
 
                 if let Some(path) = found {
+                    if *cancel.borrow() {
+                        return Err(SteamError::Cancelled);
+                    }
                     if status.success() {
                         return Ok(path);
                     }
@@ -554,6 +614,8 @@ impl DownloadQueue {
             output_dir: output_dir.display().to_string(),
             status: DownloadStatus::Queued,
             progress_percent: 0.0,
+            bytes_downloaded: 0,
+            total_bytes: 0,
             created_at_epoch_ms: now,
             updated_at_epoch_ms: now,
         };
@@ -615,6 +677,8 @@ impl DownloadQueue {
                     bytes_downloaded,
                     total_bytes,
                 };
+                task.bytes_downloaded = bytes_downloaded;
+                task.total_bytes = total_bytes;
                 task.progress_percent = if total_bytes > 0 {
                     ((bytes_downloaded as f64 / total_bytes as f64) * 100.0).clamp(0.0, 100.0) as f32
                 } else {
@@ -634,6 +698,41 @@ impl DownloadQueue {
     }
 
     pub fn mark_completed(&self, task_id: &str, output_path: PathBuf) {
+        // Never overwrite a Cancelled or already-terminal task.
+        if let Ok(guard) = self.inner.read() {
+            if let Some(task) = guard.tasks.get(task_id) {
+                if matches!(
+                    task.status,
+                    DownloadStatus::Cancelled
+                        | DownloadStatus::Completed { .. }
+                        | DownloadStatus::Failed { .. }
+                ) {
+                    return;
+                }
+            } else {
+                return;
+            }
+        }
+        // Backends that do not stream progress still need a truthful final size.
+        let measured = measure_path_bytes(&output_path);
+        if let Ok(mut guard) = self.inner.write() {
+            if let Some(task) = guard.tasks.get_mut(task_id) {
+                if matches!(
+                    task.status,
+                    DownloadStatus::Cancelled
+                        | DownloadStatus::Completed { .. }
+                        | DownloadStatus::Failed { .. }
+                ) {
+                    return;
+                }
+                if measured > 0 {
+                    task.total_bytes = measured;
+                }
+                if task.total_bytes > 0 {
+                    task.bytes_downloaded = task.total_bytes;
+                }
+            }
+        }
         self.transition_terminal(
             task_id,
             DownloadStatus::Completed {
@@ -676,6 +775,62 @@ impl DownloadQueue {
         Ok(updated)
     }
 
+    /// Cancel (if active) and remove a download task from the queue.
+    pub fn remove(&self, task_id: &str) -> SteamResult<DownloadTask> {
+        let mut guard = self
+            .inner
+            .write()
+            .map_err(|_| SteamError::InvalidState("download queue lock poisoned".into()))?;
+        if let Some(tx) = guard.cancels.remove(task_id) {
+            let _ = tx.send(true);
+        }
+        let Some(mut task) = guard.tasks.remove(task_id) else {
+            return Err(SteamError::NotFound(format!(
+                "download task not found: {task_id}"
+            )));
+        };
+        guard.order.retain(|id| id != task_id);
+        if !matches!(
+            task.status,
+            DownloadStatus::Completed { .. } | DownloadStatus::Failed { .. }
+        ) {
+            task.status = DownloadStatus::Cancelled;
+            task.updated_at_epoch_ms = now_epoch_ms();
+        }
+        Ok(task)
+    }
+
+    /// Remove all finished (`Completed`, `Failed`, `Cancelled`) tasks and return count removed.
+    pub fn clear_finished(&self) -> usize {
+        let Ok(mut guard) = self.inner.write() else {
+            return 0;
+        };
+        let to_remove: Vec<String> = guard
+            .order
+            .iter()
+            .filter(|id| {
+                guard.tasks.get(id.as_str()).is_some_and(|task| {
+                    matches!(
+                        task.status,
+                        DownloadStatus::Completed { .. }
+                            | DownloadStatus::Failed { .. }
+                            | DownloadStatus::Cancelled
+                    )
+                })
+            })
+            .cloned()
+            .collect();
+        for id in &to_remove {
+            guard.tasks.remove(id);
+            guard.cancels.remove(id);
+        }
+        if !to_remove.is_empty() {
+            let set: HashSet<&str> = to_remove.iter().map(String::as_str).collect();
+            guard.order.retain(|id| !set.contains(id.as_str()));
+        }
+        to_remove.len()
+    }
+
     fn transition_terminal(&self, task_id: &str, status: DownloadStatus, progress_percent: f32) {
         let updated = if let Ok(mut guard) = self.inner.write() {
             guard.cancels.remove(task_id);
@@ -706,6 +861,7 @@ impl DownloadQueue {
 pub struct WorkshopClient {
     auth: AuthGate,
     shared_http: SharedHttpClient,
+    #[cfg_attr(feature = "cm-client", allow(dead_code))]
     backend: Arc<dyn WorkshopBackend>,
     external_tool: Arc<RwLock<Option<ExternalToolBackend>>>,
     queue: DownloadQueue,
@@ -714,6 +870,10 @@ pub struct WorkshopClient {
     item_cache: TtlCache<u64, WorkshopItem>,
     preview_url_cache: TtlCache<u64, String>,
     preview_image_cache: TtlCache<u64, CachedPreviewImage>,
+    #[cfg(feature = "cm-client")]
+    cm_provider: Arc<RwLock<Option<crate::native::CmConnectionProvider>>>,
+    #[cfg(feature = "cm-client")]
+    native_depot_id: Arc<RwLock<u32>>,
 }
 
 impl WorkshopClient {
@@ -758,19 +918,38 @@ impl WorkshopClient {
             item_cache: TtlCache::new(ITEM_CACHE_TTL, ITEM_CACHE_MAX_ENTRIES),
             preview_url_cache: TtlCache::new(ITEM_CACHE_TTL, ITEM_CACHE_MAX_ENTRIES),
             preview_image_cache: TtlCache::new(PREVIEW_CACHE_TTL, PREVIEW_CACHE_MAX_ENTRIES),
+            #[cfg(feature = "cm-client")]
+            cm_provider: Arc::new(RwLock::new(None)),
+            #[cfg(feature = "cm-client")]
+            native_depot_id: Arc::new(RwLock::new(GARRYSMOD_APP_ID)),
         }
     }
 
     pub fn backend_name(&self) -> &str {
-        if let Ok(guard) = self.external_tool.read() {
-            if let Some(tool) = guard.as_ref() {
-                return match tool.kind {
-                    ExternalToolKind::SteamCmd => "external_steamcmd",
-                    ExternalToolKind::DepotDownloader => "external_depot_downloader",
-                };
+        #[cfg(feature = "cm-client")]
+        {
+            if let Ok(guard) = self.external_tool.read() {
+                if let Some(tool) = guard.as_ref() {
+                    return match tool.kind {
+                        ExternalToolKind::SteamCmd => "native_cdn+external_steamcmd",
+                        ExternalToolKind::DepotDownloader => "native_cdn+external_depot_downloader",
+                    };
+                }
             }
+            return "native_cdn";
         }
-        self.backend.name()
+        #[cfg(not(feature = "cm-client"))]
+        {
+            if let Ok(guard) = self.external_tool.read() {
+                if let Some(tool) = guard.as_ref() {
+                    return match tool.kind {
+                        ExternalToolKind::SteamCmd => "external_steamcmd",
+                        ExternalToolKind::DepotDownloader => "external_depot_downloader",
+                    };
+                }
+            }
+            self.backend.name()
+        }
     }
 
     /// Configure or clear an optional external downloader (`steamcmd.exe` / `DepotDownloader`).
@@ -778,6 +957,39 @@ impl WorkshopClient {
         if let Ok(mut guard) = self.external_tool.write() {
             *guard = tool;
         }
+    }
+
+    /// Attach the provider that resolves the active `steam-vent` CM connection.
+    #[cfg(feature = "cm-client")]
+    pub fn set_cm_provider(&self, provider: crate::native::CmConnectionProvider) {
+        if let Ok(mut guard) = self.cm_provider.write() {
+            *guard = Some(provider);
+        }
+    }
+
+    /// Override the depot id used by the native CDN downloader (default 4000).
+    #[cfg(feature = "cm-client")]
+    pub fn set_native_depot_id(&self, depot_id: u32) {
+        if depot_id > 0 {
+            if let Ok(mut guard) = self.native_depot_id.write() {
+                *guard = depot_id;
+            }
+        }
+    }
+
+    #[cfg(feature = "cm-client")]
+    fn native_runtime(&self) -> crate::native::NativeDownloadRuntime {
+        let depot_id = self
+            .native_depot_id
+            .read()
+            .map(|guard| *guard)
+            .unwrap_or(GARRYSMOD_APP_ID);
+        crate::native::NativeDownloadRuntime::new(
+            self.shared_http.clone(),
+            self.logger.clone(),
+            self.cm_provider.clone(),
+        )
+        .with_depot_id(depot_id)
     }
 
     /// Return the currently cached title for `workshop_id`, if available.
@@ -935,7 +1147,7 @@ impl WorkshopClient {
             .header(reqwest::header::ACCEPT, "image/jpeg,image/png,image/webp,image/gif,*/*")
             .send()
             .await
-            .map_err(|err| SteamError::Network(err.to_string()))?;
+            .map_err(|err| SteamError::Network(format_error_chain(&err)))?;
 
         if !resp.status().is_success() {
             return Err(SteamError::Network(format!(
@@ -960,7 +1172,7 @@ impl WorkshopClient {
         while let Some(chunk) = resp
             .chunk()
             .await
-            .map_err(|err| SteamError::Network(err.to_string()))?
+            .map_err(|err| SteamError::Network(format_error_chain(&err)))?
         {
             if bytes.len() + chunk.len() > MAX_PREVIEW_IMAGE_BYTES {
                 return Err(SteamError::Protocol(format!(
@@ -1077,14 +1289,57 @@ impl WorkshopClient {
         output_dir: PathBuf,
         mut cancel_rx: watch::Receiver<bool>,
     ) {
+        if *cancel_rx.borrow() {
+            let _ = self.queue.cancel(&task_id);
+            return;
+        }
         self.queue.update_progress(&task_id, 0, 0);
 
-        // Step 1: If item has a direct HTTPS legacy `file_url`, stream download it.
-        if let Some(file_url) = self
-            .item_cache
-            .get(&workshop_id)
-            .and_then(|item| item.file_url)
-            .filter(|u| u.starts_with("https://"))
+        // Step 1: always fetch fresh details; never trust the TTL cache for
+        // download decisions.
+        let http = self.shared_http.get();
+        let details_res = {
+            let fut = fetch_published_file_details(&http, workshop_id);
+            tokio::pin!(fut);
+            loop {
+                tokio::select! {
+                    res = &mut fut => break res,
+                    _ = cancel_rx.changed() => {
+                        if *cancel_rx.borrow() {
+                            let _ = self.queue.cancel(&task_id);
+                            return;
+                        }
+                    }
+                }
+            }
+        };
+        let details = match details_res {
+            Ok(item) => item,
+            Err(err) => {
+                if *cancel_rx.borrow() {
+                    let _ = self.queue.cancel(&task_id);
+                    return;
+                }
+                self.logger.error(
+                    "workshop",
+                    format!("failed to fetch Workshop details for {workshop_id}: {err}"),
+                );
+                self.queue.mark_failed(&task_id, err.to_string());
+                return;
+            }
+        };
+        if *cancel_rx.borrow() {
+            let _ = self.queue.cancel(&task_id);
+            return;
+        }
+        self.item_cache.insert(workshop_id, details.clone());
+
+        // Step 2: stream the legacy HTTPS `file_url` when present.
+        let mut direct_error: Option<SteamError> = None;
+        if let Some(file_url) = details
+            .file_url
+            .as_deref()
+            .filter(|url| url.starts_with("https://"))
         {
             self.logger.info(
                 "workshop",
@@ -1094,7 +1349,7 @@ impl WorkshopClient {
                 .download_direct_url(
                     &task_id,
                     workshop_id,
-                    &file_url,
+                    file_url,
                     &output_dir,
                     &mut cancel_rx,
                 )
@@ -1113,25 +1368,49 @@ impl WorkshopClient {
                         "workshop",
                         format!("direct HTTPS download failed for {workshop_id}: {err}"),
                     );
+                    direct_error = Some(err);
                 }
             }
         }
 
-        // Step 2: Run explicitly configured external tool (SteamCMD / DepotDownloader) if present.
-        let external_tool = self
-            .external_tool
-            .read()
-            .ok()
-            .and_then(|guard| guard.clone());
-        if let Some(tool) = external_tool {
+        if *cancel_rx.borrow() {
+            let _ = self.queue.cancel(&task_id);
+            return;
+        }
+
+        // Step 3: native Steam CM/CDN depot download with optional external tool fallback.
+        #[cfg(feature = "cm-client")]
+        {
+            if details.hcontent_file == 0 {
+                let message = match direct_error {
+                    Some(err) => format!(
+                        "direct HTTPS download failed and item has no depot manifest: {err}"
+                    ),
+                    None => format!(
+                        "Workshop item {workshop_id} has no downloadable file_url or depot manifest (hcontent_file missing)"
+                    ),
+                };
+                self.logger.error("workshop", message.clone());
+                self.queue.mark_failed(&task_id, message);
+                return;
+            }
+            if !self.auth.is_logged_in() {
+                let err = SteamError::LoginRequired;
+                self.logger.error(
+                    "workshop",
+                    format!("native download blocked for {workshop_id}: {err}"),
+                );
+                self.queue.mark_failed(&task_id, err.to_string());
+                return;
+            }
             self.logger.info(
                 "workshop",
                 format!(
-                    "downloading Workshop item {workshop_id} via {} ({})",
-                    tool.name(),
-                    tool.executable.display()
+                    "downloading Workshop item {workshop_id} via native Steam CDN (manifest={})",
+                    details.hcontent_file
                 ),
             );
+            let runtime = self.native_runtime();
             let (progress_tx, mut progress_rx) = mpsc::channel::<DownloadProgress>(32);
             let queue_for_progress = self.queue.clone();
             let progress_task_id = task_id.clone();
@@ -1144,65 +1423,120 @@ impl WorkshopClient {
                     );
                 }
             });
-            let res = tool
-                .download(workshop_id, &output_dir, progress_tx, cancel_rx)
-                .await;
+            let result = crate::native::download_native_workshop_item(
+                &runtime,
+                &details,
+                &output_dir,
+                progress_tx,
+                cancel_rx.clone(),
+            )
+            .await;
             let _ = forwarder.await;
-            match res {
+            match result {
                 Ok(path) => {
                     self.logger.info(
                         "workshop",
                         format!("Workshop item {workshop_id} downloaded to {}", path.display()),
                     );
                     self.queue.mark_completed(&task_id, path);
+                    return;
                 }
                 Err(SteamError::Cancelled) => {
                     let _ = self.queue.cancel(&task_id);
+                    return;
                 }
                 Err(err) => {
+                    if *cancel_rx.borrow() {
+                        let _ = self.queue.cancel(&task_id);
+                        return;
+                    }
+                    // Fall back to configured external tool (e.g. SteamCMD) when present.
+                    let external_tool = self
+                        .external_tool
+                        .read()
+                        .ok()
+                        .and_then(|guard| guard.clone());
+                    if let Some(tool) = external_tool {
+                        self.logger.warn(
+                            "workshop",
+                            format!(
+                                "native download failed for {workshop_id} ({err}); falling back to {}",
+                                tool.name()
+                            ),
+                        );
+                        let (progress_tx, mut progress_rx) = mpsc::channel::<DownloadProgress>(32);
+                        let queue_for_progress = self.queue.clone();
+                        let progress_task_id = task_id.clone();
+                        let forwarder = tokio::spawn(async move {
+                            while let Some(update) = progress_rx.recv().await {
+                                queue_for_progress.update_progress(
+                                    &progress_task_id,
+                                    update.bytes_downloaded,
+                                    update.total_bytes,
+                                );
+                            }
+                        });
+                        let tool_res = tool
+                            .download(workshop_id, &output_dir, progress_tx, cancel_rx)
+                            .await;
+                        let _ = forwarder.await;
+                        match tool_res {
+                            Ok(path) => {
+                                self.logger.info(
+                                    "workshop",
+                                    format!(
+                                        "Workshop item {workshop_id} downloaded via {} to {}",
+                                        tool.name(),
+                                        path.display()
+                                    ),
+                                );
+                                self.queue.mark_completed(&task_id, path);
+                            }
+                            Err(SteamError::Cancelled) => {
+                                let _ = self.queue.cancel(&task_id);
+                            }
+                            Err(tool_err) => {
+                                self.logger.error(
+                                    "workshop",
+                                    format!(
+                                        "Workshop download {workshop_id} failed (native: {err}; {}: {tool_err})",
+                                        tool.name()
+                                    ),
+                                );
+                                self.queue.mark_failed(
+                                    &task_id,
+                                    format!(
+                                        "native download failed ({err}); {} fallback failed ({tool_err})",
+                                        tool.name()
+                                    ),
+                                );
+                            }
+                        }
+                        return;
+                    }
                     self.logger.error(
                         "workshop",
-                        format!("Workshop download {workshop_id} failed: {err}"),
+                        format!("native Workshop download {workshop_id} failed: {err}"),
                     );
                     self.queue.mark_failed(&task_id, err.to_string());
+                    return;
                 }
             }
-            return;
         }
 
-        // Step 3: Fall back to configured `WorkshopBackend` (never silently hang).
-        let (progress_tx, mut progress_rx) = mpsc::channel::<DownloadProgress>(32);
-        let queue_for_progress = self.queue.clone();
-        let progress_task_id = task_id.clone();
-
-        let forwarder = tokio::spawn(async move {
-            while let Some(update) = progress_rx.recv().await {
-                queue_for_progress.update_progress(
-                    &progress_task_id,
-                    update.bytes_downloaded,
-                    update.total_bytes,
-                );
-            }
-        });
-
-        let result = self
-            .backend
-            .download(workshop_id, &output_dir, progress_tx, cancel_rx)
-            .await;
-        let _ = forwarder.await;
-
-        match result {
-            Ok(path) => self.queue.mark_completed(&task_id, path),
-            Err(SteamError::Cancelled) => {
-                let _ = self.queue.cancel(&task_id);
-            }
-            Err(err) => {
-                self.logger.error(
-                    "workshop",
-                    format!("Workshop download {workshop_id} failed: {err}"),
-                );
-                self.queue.mark_failed(&task_id, err.to_string());
-            }
+        #[cfg(not(feature = "cm-client"))]
+        {
+            let _ = (&details, &output_dir, &cancel_rx);
+            let message = match direct_error {
+                Some(err) => format!(
+                    "direct HTTPS download failed ({err}); native Steam CDN download requires feature `cm-client`"
+                ),
+                None => format!(
+                    "Workshop item {workshop_id} requires the native Steam CDN downloader (compile with feature `cm-client`)"
+                ),
+            };
+            self.logger.error("workshop", message.clone());
+            self.queue.mark_failed(&task_id, message);
         }
     }
 
@@ -1220,7 +1554,7 @@ impl WorkshopClient {
             .timeout(Duration::from_secs(300))
             .send()
             .await
-            .map_err(|err| SteamError::Network(err.to_string()))?;
+            .map_err(|err| SteamError::Network(format_error_chain(&err)))?;
         if !resp.status().is_success() {
             return Err(SteamError::Network(format!(
                 "direct download returned HTTP {}",
@@ -1240,7 +1574,7 @@ impl WorkshopClient {
                 return Err(SteamError::Cancelled);
             }
             let chunk = tokio::select! {
-                c = resp.chunk() => c.map_err(|err| SteamError::Network(err.to_string()))?,
+                c = resp.chunk() => c.map_err(|err| SteamError::Network(format_error_chain(&err)))?,
                 _ = cancel_rx.changed() => {
                     if *cancel_rx.borrow() {
                         let _ = tokio::fs::remove_file(&out_file).await;
@@ -1267,6 +1601,37 @@ impl WorkshopClient {
     pub fn cancel_download(&self, task_id: &str) -> SteamResult<DownloadTask> {
         self.queue.cancel(task_id)
     }
+
+    pub fn remove_download(&self, task_id: &str) -> SteamResult<DownloadTask> {
+        self.queue.remove(task_id)
+    }
+
+    pub fn clear_finished_downloads(&self) -> usize {
+        self.queue.clear_finished()
+    }
+
+    /// Retry a `Failed` or `Cancelled` task by replacing it with a freshly queued task.
+    pub fn retry_download(&self, task_id: &str) -> SteamResult<DownloadTask> {
+        self.auth.require_session()?;
+        let existing = self
+            .queue
+            .get(task_id)
+            .ok_or_else(|| SteamError::NotFound(format!("download task not found: {task_id}")))?;
+        if !matches!(
+            existing.status,
+            DownloadStatus::Failed { .. } | DownloadStatus::Cancelled
+        ) {
+            return Err(SteamError::InvalidState(
+                "only failed or cancelled downloads can be retried".into(),
+            ));
+        }
+        let _ = self.queue.remove(task_id);
+        self.enqueue_download(
+            existing.workshop_id,
+            existing.title,
+            PathBuf::from(existing.output_dir),
+        )
+    }
 }
 
 /// Public Steam Web API helper: `ISteamRemoteStorage/GetPublishedFileDetails/v1/`.
@@ -1291,7 +1656,7 @@ pub async fn fetch_published_file_details(
         .body(body)
         .send()
         .await
-        .map_err(|err| SteamError::Network(err.to_string()))?;
+        .map_err(|err| SteamError::Network(format_error_chain(&err)))?;
     if !resp.status().is_success() {
         return Err(SteamError::Network(format!(
             "GetPublishedFileDetails returned HTTP {}",
@@ -1333,7 +1698,7 @@ pub async fn fetch_published_file_details_batch(
         .body(body)
         .send()
         .await
-        .map_err(|err| SteamError::Network(err.to_string()))?;
+        .map_err(|err| SteamError::Network(format_error_chain(&err)))?;
     if !resp.status().is_success() {
         return Err(SteamError::Network(format!(
             "GetPublishedFileDetails batch returned HTTP {}",
@@ -1406,6 +1771,7 @@ fn parse_single_published_file_detail(details: &serde_json::Value) -> Option<Wor
         .and_then(|v| v.as_str())
         .filter(|s| s.starts_with("https://"))
         .map(ToOwned::to_owned);
+    let hcontent_file = parse_u64_field(details.get("hcontent_file")).unwrap_or(0);
     let tags = details
         .get("tags")
         .and_then(|v| v.as_array())
@@ -1435,6 +1801,7 @@ fn parse_single_published_file_detail(details: &serde_json::Value) -> Option<Wor
         file_size,
         preview_url,
         file_url,
+        hcontent_file,
         tags,
         required_items,
         consumer_app_id,
@@ -1464,7 +1831,7 @@ pub async fn fetch_collection_details(
         .body(body)
         .send()
         .await
-        .map_err(|err| SteamError::Network(err.to_string()))?;
+        .map_err(|err| SteamError::Network(format_error_chain(&err)))?;
     if !resp.status().is_success() {
         return Err(SteamError::Network(format!(
             "GetCollectionDetails returned HTTP {}",
@@ -1708,14 +2075,29 @@ pub async fn fetch_workshop_browse(
     let url = build_workshop_browse_url(query)?;
     let started = std::time::Instant::now();
     if let Some(log) = logger {
+        let mut combined_tags: Vec<&str> = Vec::new();
+        let mut seen = HashSet::new();
+        for raw in query.tag.iter().chain(query.tags.iter()) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("all") || trimmed == "全部" {
+                continue;
+            }
+            if seen.insert(trimmed.to_ascii_lowercase()) {
+                combined_tags.push(trimmed);
+            }
+        }
+        let tags_label = if combined_tags.is_empty() {
+            "all".to_owned()
+        } else {
+            combined_tags.join(",")
+        };
         log.info(
             "workshop",
             format!(
-                "browsing Workshop (sort={}, page={}, has_search={}, tag={})",
+                "browsing Workshop (sort={}, page={}, has_search={}, tags={tags_label})",
                 query.sort.as_query_value(),
                 page,
                 query.search_text.as_deref().is_some_and(|s| !s.trim().is_empty()),
-                query.tag.as_deref().unwrap_or("all")
             ),
         );
     }
@@ -1729,13 +2111,14 @@ pub async fn fetch_workshop_browse(
         .await
         .map_err(|err| {
             let elapsed_ms = started.elapsed().as_millis();
+            let detail = format_error_chain(&err);
             if let Some(log) = logger {
                 log.error(
                     "workshop",
-                    format!("Workshop browse request failed after {elapsed_ms}ms: {err}"),
+                    format!("Workshop browse request failed after {elapsed_ms}ms: {detail}"),
                 );
             }
-            SteamError::Network(err.to_string())
+            SteamError::Network(detail)
         })?;
 
     let status = resp.status();

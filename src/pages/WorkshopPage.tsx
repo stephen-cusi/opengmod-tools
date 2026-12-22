@@ -18,6 +18,11 @@ import {
   Package,
   X,
   Eye,
+  RotateCcw,
+  FolderOpen,
+  Copy,
+  Ban,
+  AlertTriangle,
 } from "lucide-react";
 import { api, isTauri } from "../api/client";
 import type {
@@ -34,6 +39,7 @@ import { PageHeader } from "../components/PageHeader";
 import { StatusBadge } from "../components/StatusBadge";
 import { EmptyState } from "../components/EmptyState";
 import { WorkshopDetailDrawer } from "../components/WorkshopDetailDrawer";
+import { ContextMenu, type ContextMenuItem } from "../components/ContextMenu";
 
 interface WorkshopPageProps {
   steamStatus: SteamStatusResponse;
@@ -169,6 +175,15 @@ export function WorkshopPage({
   const [junctionId, setJunctionId] = useState("");
   const [junctionSource, setJunctionSource] = useState("");
   const [busy, setBusy] = useState(false);
+
+  // Context menu & delete-files confirm dialog state
+  const [contextMenu, setContextMenu] = useState<{
+    open: boolean;
+    x: number;
+    y: number;
+    items: ContextMenuItem[];
+  }>({ open: false, x: 0, y: 0, items: [] });
+  const [confirmDeleteTask, setConfirmDeleteTask] = useState<DownloadTask | null>(null);
 
   const loggedIn = steamStatus.logged_in;
 
@@ -384,6 +399,44 @@ export function WorkshopPage({
     }
   };
 
+  const isTaskActive = (status: DownloadTask["status"]) =>
+    status === "Queued" ||
+    status === "FetchingMetadata" ||
+    status === "Downloading" ||
+    status === "Extracting";
+
+  const handleCopyId = async (id: string) => {
+    try {
+      await navigator.clipboard.writeText(id);
+      onNotify("ok", `已复制工坊 ID：${id}`);
+    } catch {
+      onNotify("err", "复制失败，请手动复制");
+    }
+  };
+
+  const handleInspectById = (id: string, preview: WorkshopBrowseItem | null = null) => {
+    if (!/^\d+$/.test(id)) return;
+    const requestId = ++detailRequestRef.current;
+    setDrawerPreview(preview);
+    setDrawerDetail(null);
+    setDrawerError(null);
+    setDrawerOpen(true);
+    setDrawerLoading(true);
+    void api
+      .steamGetWorkshopInfo(id)
+      .then((detail) => {
+        if (requestId !== detailRequestRef.current) return;
+        setDrawerDetail(detail);
+      })
+      .catch((err) => {
+        if (requestId !== detailRequestRef.current) return;
+        setDrawerError(String(err));
+      })
+      .finally(() => {
+        if (requestId === detailRequestRef.current) setDrawerLoading(false);
+      });
+  };
+
   const handleCancel = async (taskId: string) => {
     try {
       setDownloads(await api.steamCancelDownload(taskId));
@@ -391,6 +444,172 @@ export function WorkshopPage({
     } catch (err) {
       onNotify("err", String(err));
     }
+  };
+
+  const handleRetry = async (taskId: string) => {
+    if (!loggedIn) {
+      onNotify("info", "重试下载前请先登录 Steam 账号");
+      onGoToSteam();
+      return;
+    }
+    try {
+      setDownloads(await api.steamRetryDownload(taskId));
+      onNotify("ok", "已重新加入下载队列");
+    } catch (err) {
+      onNotify("err", String(err));
+    }
+  };
+
+  const handleRemove = async (taskId: string, deleteFiles = false) => {
+    try {
+      setDownloads(await api.steamRemoveDownload(taskId, deleteFiles));
+      if (deleteFiles) {
+        onAddonsChanged();
+        onNotify("info", "已删除下载记录并清理对应文件");
+      } else {
+        onNotify("info", "已从下载队列移除记录");
+      }
+    } catch (err) {
+      onNotify("err", String(err));
+    }
+  };
+
+  const handleClearFinished = async () => {
+    try {
+      setDownloads(await api.steamClearFinishedDownloads());
+      onNotify("info", "已清空已完成、已失败和已取消的记录");
+    } catch (err) {
+      onNotify("err", String(err));
+    }
+  };
+
+  const openTaskFolder = (task: DownloadTask) => {
+    if (!task.target_path) {
+      onNotify("info", "该任务暂无本地目标路径");
+      return;
+    }
+    void api.openPath(task.target_path).catch((err) => onNotify("err", String(err)));
+  };
+
+  const openBrowseContextMenu = (e: React.MouseEvent, item: WorkshopBrowseItem) => {
+    e.preventDefault();
+    const idStr = String(item.id);
+    const items: ContextMenuItem[] = [
+      {
+        id: "detail",
+        label: "查看详情",
+        icon: Eye,
+        onSelect: () => void handleInspectBrowseItem(item),
+      },
+      {
+        id: "download",
+        label: loggedIn ? "加入下载" : "登录后下载",
+        icon: loggedIn ? Download : Lock,
+        onSelect: () => void handleEnqueueIds([idStr]),
+      },
+      {
+        id: "copy-id",
+        label: "复制 ID",
+        icon: Copy,
+        dividerBefore: true,
+        onSelect: () => void handleCopyId(idStr),
+      },
+      {
+        id: "open-web",
+        label: "打开 Steam 网页",
+        icon: ExternalLink,
+        onSelect: () => handleOpenExternal(item.file_url),
+      },
+    ];
+    setContextMenu({ open: true, x: e.clientX, y: e.clientY, items });
+  };
+
+  const openQueueContextMenu = (e: React.MouseEvent, task: DownloadTask) => {
+    e.preventDefault();
+    const steamUrl = `https://steamcommunity.com/sharedfiles/filedetails/?id=${task.published_file_id}`;
+    const menuItems: ContextMenuItem[] = [];
+
+    if (isTaskActive(task.status)) {
+      menuItems.push({
+        id: "cancel",
+        label: "取消下载",
+        icon: Ban,
+        danger: true,
+        onSelect: () => void handleCancel(task.id),
+      });
+      menuItems.push({
+        id: "detail",
+        label: "查看详情",
+        icon: Eye,
+        onSelect: () => handleInspectById(task.published_file_id),
+      });
+    } else if (task.status === "Completed") {
+      menuItems.push({
+        id: "open-dir",
+        label: "打开所在目录",
+        icon: FolderOpen,
+        disabled: !task.target_path,
+        onSelect: () => openTaskFolder(task),
+      });
+      menuItems.push({
+        id: "detail",
+        label: "查看详情",
+        icon: Eye,
+        onSelect: () => handleInspectById(task.published_file_id),
+      });
+      menuItems.push({
+        id: "remove",
+        label: "删除记录",
+        icon: Trash2,
+        dividerBefore: true,
+        onSelect: () => void handleRemove(task.id, false),
+      });
+      menuItems.push({
+        id: "remove-files",
+        label: "删除记录并清理文件",
+        icon: AlertTriangle,
+        danger: true,
+        disabled: !task.target_path,
+        onSelect: () => setConfirmDeleteTask(task),
+      });
+    } else {
+      menuItems.push({
+        id: "retry",
+        label: "重试下载",
+        icon: RotateCcw,
+        onSelect: () => void handleRetry(task.id),
+      });
+      menuItems.push({
+        id: "detail",
+        label: "查看详情",
+        icon: Eye,
+        onSelect: () => handleInspectById(task.published_file_id),
+      });
+      menuItems.push({
+        id: "remove",
+        label: "删除记录",
+        icon: Trash2,
+        danger: true,
+        dividerBefore: true,
+        onSelect: () => void handleRemove(task.id, false),
+      });
+    }
+
+    menuItems.push({
+      id: "copy-id",
+      label: "复制 ID",
+      icon: Copy,
+      dividerBefore: true,
+      onSelect: () => void handleCopyId(task.published_file_id),
+    });
+    menuItems.push({
+      id: "open-web",
+      label: "打开 Steam 网页",
+      icon: ExternalLink,
+      onSelect: () => handleOpenExternal(steamUrl),
+    });
+
+    setContextMenu({ open: true, x: e.clientX, y: e.clientY, items: menuItems });
   };
 
   const toggleSelect = (id: string) => {
@@ -497,7 +716,7 @@ export function WorkshopPage({
             <h2 className="text-[14px] font-semibold">创建 NTFS Junction 复用本机已订阅工坊</h2>
             <p className="mt-1 text-[12.5px]" style={{ color: "var(--text-secondary)" }}>
               将本机 Steam 客户端下载的工坊目录链接到{" "}
-              <code className="font-mono">content/workshop/garrysmod/&lt;id&gt;</code>，避免重复占用磁盘空间。
+              <code className="font-mono">content/workshop/4000/&lt;id&gt;</code>，避免重复占用磁盘空间。
             </p>
           </div>
           <form onSubmit={handleCreateJunction} className="space-y-3">
@@ -794,6 +1013,7 @@ export function WorkshopPage({
                       return (
                         <article
                           key={idStr}
+                          onContextMenu={(e) => openBrowseContextMenu(e, item)}
                           className="surface-card group flex flex-col overflow-hidden rounded-lg transition-colors hover:border-[var(--accent-primary)]"
                         >
                           {/* Edge-to-edge square cover with clean hover action bar */}
@@ -1031,16 +1251,27 @@ export function WorkshopPage({
         </div>
       ) : (
         <section className="surface-card rounded-xl p-5">
-          <div className="mb-3 flex items-center justify-between">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-[14px] font-semibold">下载队列</h3>
-            <button
-              type="button"
-              onClick={() => void refreshDownloads()}
-              className="btn-ghost inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11.5px]"
-            >
-              <RefreshCw className="h-3 w-3" />
-              刷新
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={!downloads.some((t) => !isTaskActive(t.status))}
+                onClick={() => void handleClearFinished()}
+                className="btn-ghost inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11.5px]"
+              >
+                <Trash2 className="h-3 w-3" />
+                清空已完成
+              </button>
+              <button
+                type="button"
+                onClick={() => void refreshDownloads()}
+                className="btn-ghost inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11.5px]"
+              >
+                <RefreshCw className="h-3 w-3" />
+                刷新
+              </button>
+            </div>
           </div>
           {downloads.length === 0 ? (
             <div className="py-10 text-center text-[12.5px]" style={{ color: "var(--text-muted)" }}>
@@ -1048,71 +1279,119 @@ export function WorkshopPage({
             </div>
           ) : (
             <div className="space-y-2.5">
-              {downloads.map((task) => (
-                <div key={task.id} className="surface-inset rounded-lg p-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex min-w-0 items-center gap-2">
-                      <span className="truncate font-medium">{task.title}</span>
-                      <StatusBadge tone="neutral" mono>
-                        {task.published_file_id}
-                      </StatusBadge>
-                      <StatusBadge
-                        tone={
-                          task.status === "Completed"
-                            ? "ok"
-                            : task.status === "Failed"
-                              ? "err"
-                              : task.status === "Cancelled"
-                                ? "neutral"
-                                : "accent"
-                        }
-                      >
-                        {task.status}
-                      </StatusBadge>
+              {downloads.map((task) => {
+                const active = isTaskActive(task.status);
+                return (
+                  <div
+                    key={task.id}
+                    onContextMenu={(e) => openQueueContextMenu(e, task)}
+                    className="surface-inset rounded-lg p-3 transition-colors hover:border-[var(--border-strong)]"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => handleInspectById(task.published_file_id)}
+                          className="truncate text-left font-medium hover:text-[var(--accent-primary)]"
+                          title={task.title}
+                        >
+                          {task.title}
+                        </button>
+                        <StatusBadge tone="neutral" mono>
+                          {task.published_file_id}
+                        </StatusBadge>
+                        <StatusBadge
+                          tone={
+                            task.status === "Completed"
+                              ? "ok"
+                              : task.status === "Failed"
+                                ? "err"
+                                : task.status === "Cancelled"
+                                  ? "neutral"
+                                  : "accent"
+                          }
+                        >
+                          {task.status}
+                        </StatusBadge>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        {active && (
+                          <button
+                            type="button"
+                            onClick={() => void handleCancel(task.id)}
+                            className="btn-ghost inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11.5px]"
+                            title="取消下载"
+                          >
+                            <Ban className="h-3 w-3" />
+                            取消
+                          </button>
+                        )}
+                        {task.status === "Completed" && task.target_path && (
+                          <button
+                            type="button"
+                            onClick={() => openTaskFolder(task)}
+                            className="btn-ghost rounded-md p-1.5"
+                            title="打开所在目录"
+                            aria-label="打开所在目录"
+                          >
+                            <FolderOpen className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                        {(task.status === "Failed" || task.status === "Cancelled") && (
+                          <button
+                            type="button"
+                            onClick={() => void handleRetry(task.id)}
+                            className="btn-ghost inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11.5px]"
+                            title="重试下载"
+                          >
+                            <RotateCcw className="h-3 w-3" />
+                            重试
+                          </button>
+                        )}
+                        {!active && (
+                          <button
+                            type="button"
+                            onClick={() => void handleRemove(task.id, false)}
+                            className="btn-ghost rounded-md p-1.5 hover:text-[var(--status-err)]"
+                            title="删除记录"
+                            aria-label="删除记录"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
                     </div>
-                    {(task.status === "Queued" ||
-                      task.status === "Downloading" ||
-                      task.status === "FetchingMetadata") && (
-                      <button
-                        type="button"
-                        onClick={() => void handleCancel(task.id)}
-                        className="btn-ghost inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11.5px]"
-                      >
-                        <Trash2 className="h-3 w-3" />
-                        取消
-                      </button>
+                    <div
+                      className="mt-2 h-1.5 w-full overflow-hidden rounded-full"
+                      style={{ backgroundColor: "var(--bg-surface-hover)" }}
+                    >
+                      <div
+                        className="h-full rounded-full transition-all"
+                        style={{
+                          width: `${Math.min(100, Math.max(0, task.progress))}%`,
+                          backgroundColor:
+                            task.status === "Failed"
+                              ? "var(--status-err)"
+                              : task.status === "Completed"
+                                ? "var(--status-ok)"
+                                : "var(--accent-primary)",
+                        }}
+                      />
+                    </div>
+                    <div className="mt-1.5 flex justify-between text-[11px] tabular-nums" style={{ color: "var(--text-muted)" }}>
+                      <span>
+                        {formatBytes(task.downloaded_bytes)} / {formatBytes(task.total_bytes)}
+                      </span>
+                      <span>{task.progress.toFixed(0)}%</span>
+                    </div>
+                    {task.error && (
+                      <div className="mt-1 text-[11.5px]" style={{ color: "var(--status-err)" }}>
+                        {task.error}
+                      </div>
                     )}
                   </div>
-                  <div
-                    className="mt-2 h-1.5 w-full overflow-hidden rounded-full"
-                    style={{ backgroundColor: "var(--bg-surface-hover)" }}
-                  >
-                    <div
-                      className="h-full rounded-full transition-all"
-                      style={{
-                        width: `${Math.min(100, Math.max(0, task.progress))}%`,
-                        backgroundColor:
-                          task.status === "Failed"
-                            ? "var(--status-err)"
-                            : task.status === "Completed"
-                              ? "var(--status-ok)"
-                              : "var(--accent-primary)",
-                      }}
-                    />
-                  </div>
-                  <div className="mt-1.5 flex justify-between text-[11px] tabular-nums" style={{ color: "var(--text-muted)" }}>
-                    <span>
-                      {formatBytes(task.downloaded_bytes)} / {formatBytes(task.total_bytes)}
-                    </span>
-                    <span>{task.progress.toFixed(0)}%</span>
-                  </div>
-                  {task.error && (
-                    <div className="mt-1 text-[11.5px]" style={{ color: "var(--status-err)" }}>
-                      {task.error}
-                    </div>
-                  )}
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </section>
@@ -1130,6 +1409,73 @@ export function WorkshopPage({
         onGoToSteam={onGoToSteam}
         onOpenExternal={handleOpenExternal}
       />
+
+      <ContextMenu
+        open={contextMenu.open}
+        x={contextMenu.x}
+        y={contextMenu.y}
+        items={contextMenu.items}
+        onClose={() => setContextMenu((prev) => ({ ...prev, open: false }))}
+      />
+
+      {confirmDeleteTask && (
+        <div
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 p-4"
+          onClick={() => setConfirmDeleteTask(null)}
+        >
+          <div
+            className="surface-card w-full max-w-md space-y-4 rounded-xl p-5 shadow-2xl"
+            style={{ borderColor: "var(--border-strong)" }}
+            onClick={(e) => e.stopPropagation()}
+            role="dialog"
+            aria-modal="true"
+            aria-label="确认删除下载文件"
+          >
+            <div className="flex items-start gap-3">
+              <div
+                className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg"
+                style={{
+                  backgroundColor: "var(--status-err-soft)",
+                  color: "var(--status-err)",
+                }}
+              >
+                <AlertTriangle className="h-4.5 w-4.5" />
+              </div>
+              <div className="min-w-0">
+                <h3 className="text-[14px] font-semibold">删除记录并清理文件</h3>
+                <p className="mt-1 text-[12.5px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+                  确定移除「{confirmDeleteTask.title}」（ID {confirmDeleteTask.published_file_id}）并删除已下载的本地文件吗？此操作无法撤销。
+                </p>
+                {confirmDeleteTask.target_path && (
+                  <pre className="code-block mt-2 overflow-x-auto rounded-lg px-2.5 py-1.5 text-[11px] break-all whitespace-pre-wrap">
+                    {confirmDeleteTask.target_path}
+                  </pre>
+                )}
+              </div>
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteTask(null)}
+                className="btn-ghost rounded-lg px-3.5 py-1.5 text-[12.5px] font-medium"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const target = confirmDeleteTask;
+                  setConfirmDeleteTask(null);
+                  void handleRemove(target.id, true);
+                }}
+                className="btn-danger rounded-lg px-3.5 py-1.5 text-[12.5px] font-semibold"
+              >
+                确认删除
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

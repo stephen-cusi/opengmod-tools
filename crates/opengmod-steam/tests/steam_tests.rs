@@ -20,7 +20,6 @@ use opengmod_steam::workshop::{
     build_workshop_browse_url, parse_published_file_details_json, parse_workshop_browse_html,
     parse_workshop_input, DownloadProgress, DownloadQueue, DownloadStatus, ExternalToolBackend,
     ExternalToolKind, NativeCdnBackend, WorkshopBackend, WorkshopBrowseQuery, WorkshopBrowseSort,
-    WorkshopClient,
 };
 use opengmod_steam::{build_http_client, SteamService};
 use tempfile::tempdir;
@@ -437,49 +436,62 @@ async fn login_guard_and_token_storage_flow() {
     assert_eq!(storage.load_refresh_token("guarded_user").unwrap(), None);
 }
 
+#[test]
+fn completed_task_reports_measured_payload_bytes() {
+    let queue = DownloadQueue::new();
+    let dir = tempdir().unwrap();
+    let item_dir = dir.path().join("3859014059");
+    std::fs::create_dir_all(&item_dir).unwrap();
+    std::fs::write(item_dir.join("gmpublisher.gma"), vec![0u8; 4096]).unwrap();
+
+    let (task, _cancel) = queue.enqueue(3859014059, Some("Measured".into()), item_dir.clone());
+    queue.mark_completed(&task.task_id, item_dir);
+
+    let done = queue.get(&task.task_id).unwrap();
+    assert!(matches!(done.status, DownloadStatus::Completed { .. }));
+    assert_eq!(done.total_bytes, 4096);
+    assert_eq!(done.bytes_downloaded, 4096);
+    assert!((done.progress_percent - 100.0).abs() < f32::EPSILON);
+}
+
 #[tokio::test]
 async fn download_queue_lifecycle() {
-    let gate = AuthGate::new();
-    gate.set_state(AuthState::LoggedIn(AccountSession::new(
-        VALID_STEAMID64,
-        "alice",
-        "Alice",
-        None,
-        Some(true),
-    )));
+    let dir = tempdir().unwrap();
+    let queue = DownloadQueue::new();
+    let mut rx = queue.subscribe();
 
-    // 1. Successful completion path.
-    let client = WorkshopClient::new(
-        gate.clone(),
-        build_http_client().unwrap(),
-        Arc::new(MockWorkshopBackend { fail_with: None }),
-    );
-    let mut rx = client.queue().subscribe();
-    let completed = client
-        .enqueue_and_run_download(104691717, Some("Test Addon".into()), PathBuf::from("out"))
-        .await
-        .unwrap();
+    // 1. Successful completion path (offline; queue measured output bytes).
+    let item_dir = dir.path().join("104691717");
+    let (task, cancel_rx) =
+        queue.enqueue(104691717, Some("Test Addon".into()), item_dir.clone());
+    assert_eq!(task.status, DownloadStatus::Queued);
+    queue.update_progress(&task.task_id, 50, 100);
+    assert!(matches!(
+        queue.get(&task.task_id).unwrap().status,
+        DownloadStatus::Downloading { .. }
+    ));
+    std::fs::create_dir_all(&item_dir).unwrap();
+    std::fs::write(item_dir.join("payload.bin"), vec![7u8; 2048]).unwrap();
+    queue.mark_completed(&task.task_id, item_dir.clone());
+    let completed = queue.get(&task.task_id).unwrap();
     assert!(matches!(completed.status, DownloadStatus::Completed { .. }));
     assert!((completed.progress_percent - 100.0).abs() < f32::EPSILON);
+    assert_eq!(completed.bytes_downloaded, 2048);
     assert!(rx.try_recv().is_ok());
+    assert!(*cancel_rx.borrow() == false);
 
-    // 2. Honest failure path with NativeCdnBackend.
-    let native_client = WorkshopClient::new(
-        gate.clone(),
-        build_http_client().unwrap(),
-        Arc::new(NativeCdnBackend),
-    );
-    let failed = native_client
-        .enqueue_and_run_download(200, None, PathBuf::from("out"))
-        .await
-        .unwrap();
-    assert!(matches!(failed.status, DownloadStatus::Failed { .. }));
+    // 2. Honest failure path.
+    let (failed_task, _failed_cancel) = queue.enqueue(200, None, dir.path().join("200"));
+    queue.mark_failed(&failed_task.task_id, "native backend unavailable".into());
+    assert!(matches!(
+        queue.get(&failed_task.task_id).unwrap().status,
+        DownloadStatus::Failed { .. }
+    ));
 
     // 3. Cancellation path.
-    let queue = DownloadQueue::new();
-    let (task, cancel_rx) = queue.enqueue(300, None, PathBuf::from("out"));
-    assert_eq!(task.status, DownloadStatus::Queued);
-    let cancelled = queue.cancel(&task.task_id).unwrap();
+    let (cancel_task, cancel_rx) = queue.enqueue(300, None, dir.path().join("300"));
+    assert_eq!(cancel_task.status, DownloadStatus::Queued);
+    let cancelled = queue.cancel(&cancel_task.task_id).unwrap();
     assert_eq!(cancelled.status, DownloadStatus::Cancelled);
     assert!(*cancel_rx.borrow());
 }
@@ -495,6 +507,7 @@ fn parse_published_file_details_json_and_external_args() {
                 "description": "Electronics addon",
                 "creator": "76561198000000001",
                 "file_size": "123456",
+                "hcontent_file": "987654321",
                 "preview_url": "https://steamuserimages-a.akamaihd.net/ugc/example.jpg",
                 "consumer_app_id": 4000,
                 "time_updated": 1700000000,
@@ -507,6 +520,8 @@ fn parse_published_file_details_json_and_external_args() {
     assert_eq!(item.published_file_id, 104691717);
     assert_eq!(item.title, "Wiremod");
     assert_eq!(item.file_size, 123456);
+    assert_eq!(item.hcontent_file, 987654321);
+    assert_eq!(item.consumer_app_id, Some(4000));
     assert_eq!(item.tags, vec!["Tool", "Fun"]);
     assert_eq!(item.required_items, vec![999]);
 
@@ -1590,4 +1605,147 @@ async fn ipc_preview_endpoint_requires_bearer_and_validates_id() {
     assert_eq!(body["error"]["code"], "invalid_input");
 
     handle.shutdown().await;
+}
+
+#[test]
+fn dynamic_system_proxy_refresh_and_error_chain() {
+    use opengmod_steam::{format_error_chain, ProxyConfig, ProxyMode, SharedHttpClient};
+    use std::sync::Mutex;
+
+    // Nested error chain formatting exposes root causes clearly.
+    #[derive(Debug)]
+    struct Outer(std::io::Error);
+    impl std::fmt::Display for Outer {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("error sending request")
+        }
+    }
+    impl std::error::Error for Outer {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.0)
+        }
+    }
+    let chained = format_error_chain(&Outer(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        "connect timed out",
+    )));
+    assert_eq!(chained, "error sending request: connect timed out");
+
+    // Dynamic system proxy provider updates client automatically when toggled.
+    let current = Arc::new(Mutex::new(None::<String>));
+    let provider_state = current.clone();
+    let svc = SteamService::new().unwrap();
+    svc.set_system_proxy_provider(Arc::new(move || provider_state.lock().unwrap().clone()));
+    assert_eq!(svc.effective_proxy(), None);
+
+    // Simulate user enabling Windows proxy with credentials (must be redacted in logs/label).
+    *current.lock().unwrap() = Some("http://user:secret@127.0.0.1:7897".into());
+    let shared = SharedHttpClient::new(build_http_client().unwrap(), None);
+    let p_state = current.clone();
+    shared.set_system_proxy_provider(Arc::new(move || p_state.lock().unwrap().clone()));
+    assert_eq!(
+        shared.effective_proxy().as_deref(),
+        Some("http://127.0.0.1:7897")
+    );
+
+    // Custom mode ignores OS proxy changes until switched back to System.
+    shared
+        .set_config(
+            &ProxyConfig {
+                mode: ProxyMode::Custom,
+                url: Some("http://127.0.0.1:8888".into()),
+            },
+            None,
+        )
+        .unwrap();
+    *current.lock().unwrap() = Some("http://127.0.0.1:9999".into());
+    assert_eq!(
+        shared.effective_proxy().as_deref(),
+        Some("http://127.0.0.1:8888")
+    );
+
+    // Switching back to System picks up the latest provider value immediately.
+    shared
+        .set_config(
+            &ProxyConfig {
+                mode: ProxyMode::System,
+                url: None,
+            },
+            current.lock().unwrap().as_deref(),
+        )
+        .unwrap();
+    assert_eq!(
+        shared.effective_proxy().as_deref(),
+        Some("http://127.0.0.1:9999")
+    );
+
+    assert!(svc
+        .logs()
+        .iter()
+        .all(|e| !e.message.contains("secret") && !e.message.contains("user:")));
+}
+
+#[test]
+fn download_queue_cancel_immutability_remove_clear_and_retry() {
+    let queue = DownloadQueue::new();
+    let (t1, cancel_rx1) = queue.enqueue(101, Some("One".into()), PathBuf::from("out/101"));
+    let (t2, _cancel_rx2) = queue.enqueue(102, Some("Two".into()), PathBuf::from("out/102"));
+    let (t3, _cancel_rx3) = queue.enqueue(103, Some("Three".into()), PathBuf::from("out/103"));
+
+    // Cancelling t1 locks it against subsequent Downloading/Completed/Failed updates.
+    queue.update_progress(&t1.task_id, 25, 100);
+    let cancelled = queue.cancel(&t1.task_id).unwrap();
+    assert_eq!(cancelled.status, DownloadStatus::Cancelled);
+    assert!(*cancel_rx1.borrow());
+    queue.update_progress(&t1.task_id, 99, 100);
+    queue.mark_completed(&t1.task_id, PathBuf::from("out/101"));
+    queue.mark_failed(&t1.task_id, "late failure".into());
+    let still_cancelled = queue.get(&t1.task_id).unwrap();
+    assert_eq!(still_cancelled.status, DownloadStatus::Cancelled);
+    assert_eq!(still_cancelled.bytes_downloaded, 25);
+    assert_eq!(still_cancelled.total_bytes, 100);
+
+    // Mark t2 completed; leave t3 queued.
+    queue.mark_completed(&t2.task_id, PathBuf::from("out/102"));
+    assert_eq!(queue.len(), 3);
+
+    // clear_finished removes t1 (Cancelled) and t2 (Completed), keeping active t3 (Queued).
+    assert_eq!(queue.clear_finished(), 2);
+    assert_eq!(queue.len(), 1);
+    assert!(queue.get(&t3.task_id).is_some());
+
+    // remove cancels active t3 and deletes it from the queue.
+    let removed = queue.remove(&t3.task_id).unwrap();
+    assert_eq!(removed.status, DownloadStatus::Cancelled);
+    assert_eq!(queue.len(), 0);
+    assert!(queue.remove("missing").is_err());
+
+    // SteamService::retry_download checks login gate and state restrictions.
+    let svc = SteamService::new().unwrap();
+    assert!(matches!(
+        svc.retry_download("missing"),
+        Err(SteamError::LoginRequired)
+    ));
+    svc.auth_gate().set_state(AuthState::LoggedIn(AccountSession::new(
+        VALID_STEAMID64,
+        "alice",
+        "Alice",
+        None,
+        Some(true),
+    )));
+    let (active, _) = svc
+        .workshop()
+        .queue()
+        .enqueue(200, Some("Active".into()), PathBuf::from("out/200"));
+    assert!(matches!(
+        svc.retry_download(&active.task_id),
+        Err(SteamError::InvalidState(_))
+    ));
+    let _ = svc.cancel_download(&active.task_id).unwrap();
+    let retried = svc.retry_download(&active.task_id).unwrap();
+    assert_ne!(retried.task_id, active.task_id);
+    assert_eq!(retried.workshop_id, 200);
+    assert_eq!(retried.title.as_deref(), Some("Active"));
+    assert!(svc.workshop().queue().get(&active.task_id).is_none());
+    let _ = svc.remove_download(&retried.task_id).unwrap();
 }

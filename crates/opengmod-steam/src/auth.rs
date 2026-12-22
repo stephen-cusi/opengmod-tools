@@ -315,6 +315,15 @@ pub trait SteamAuthBackend: Send + Sync {
     fn submit_steam_guard<'a>(&'a self, code: &'a str) -> BoxFuture<'a, SteamResult<AuthOutcome>>;
 
     fn logout<'a>(&'a self) -> BoxFuture<'a, SteamResult<()>>;
+
+    /// Return a clone of the active Steam CM connection, when the backend holds one.
+    ///
+    /// Used by the native depot CDN downloader. Defaults to `None` for backends
+    /// that do not maintain a live CM session.
+    #[cfg(feature = "cm-client")]
+    fn cm_connection<'a>(&'a self) -> BoxFuture<'a, Option<steam_vent::Connection>> {
+        Box::pin(async { None })
+    }
 }
 
 /// Default backend when no CM client implementation is attached.

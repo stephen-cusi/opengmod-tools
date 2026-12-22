@@ -557,6 +557,8 @@ fn error_response(err: SteamError) -> (u16, serde_json::Value) {
         SteamError::InvalidInput(_) | SteamError::InvalidState(_) => 400,
         SteamError::NotFound(_) => 404,
         SteamError::Unsupported(_) | SteamError::NotImplemented(_) => 501,
+        SteamError::Denied(_) => 403,
+        SteamError::CmUnavailable(_) => 503,
         SteamError::Network(_) | SteamError::Protocol(_) => 502,
         SteamError::Io(_) | SteamError::Serialization(_) | SteamError::Storage(_) => 500,
         SteamError::Cancelled => 409,

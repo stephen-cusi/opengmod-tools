@@ -2,6 +2,7 @@ import { Fragment, useMemo, useState, type ReactNode } from "react";
 
 interface SteamBbCodeProps {
   text: string;
+  onImageClick?: (url: string) => void;
 }
 
 function isSafeHttpUrl(raw: string, httpsOnly = false): string | null {
@@ -72,14 +73,19 @@ function findMatchingClose(
   return null;
 }
 
-function renderListItems(content: string, ordered: boolean, keyPrefix: string): ReactNode {
+function renderListItems(
+  content: string,
+  ordered: boolean,
+  keyPrefix: string,
+  onImageClick?: (url: string) => void
+): ReactNode {
   const rawParts = content.split(/\[\*\]/g);
   const items = rawParts
     .map((part) => part.replace(/^\s+|\s+$/g, ""))
     .filter((part) => part.length > 0);
 
   if (items.length === 0) {
-    return parseBbCode(content, `${keyPrefix}-flat`);
+    return parseBbCode(content, `${keyPrefix}-flat`, onImageClick);
   }
 
   const Tag = ordered ? "ol" : "ul";
@@ -90,7 +96,7 @@ function renderListItems(content: string, ordered: boolean, keyPrefix: string): 
     >
       {items.map((item, idx) => (
         <li key={`${keyPrefix}-li-${idx}`} className="leading-relaxed">
-          {parseBbCode(item, `${keyPrefix}-li-${idx}`)}
+          {parseBbCode(item, `${keyPrefix}-li-${idx}`, onImageClick)}
         </li>
       ))}
     </Tag>
@@ -107,7 +113,11 @@ function parsePlainLines(text: string, keyPrefix: string): ReactNode[] {
   return nodes;
 }
 
-function parseBbCode(input: string, keyPrefix: string): ReactNode[] {
+function parseBbCode(
+  input: string,
+  keyPrefix: string,
+  onImageClick?: (url: string) => void
+): ReactNode[] {
   const out: ReactNode[] = [];
   let cursor = 0;
   let seq = 0;
@@ -197,17 +207,17 @@ function parseBbCode(input: string, keyPrefix: string): ReactNode[] {
       case "b":
         out.push(
           <strong key={nodeKey} className="font-semibold" style={{ color: "var(--text-primary)" }}>
-            {parseBbCode(inner, nodeKey)}
+            {parseBbCode(inner, nodeKey, onImageClick)}
           </strong>
         );
         break;
       case "i":
-        out.push(<em key={nodeKey}>{parseBbCode(inner, nodeKey)}</em>);
+        out.push(<em key={nodeKey}>{parseBbCode(inner, nodeKey, onImageClick)}</em>);
         break;
       case "u":
         out.push(
           <span key={nodeKey} className="underline underline-offset-2">
-            {parseBbCode(inner, nodeKey)}
+            {parseBbCode(inner, nodeKey, onImageClick)}
           </span>
         );
         break;
@@ -215,7 +225,7 @@ function parseBbCode(input: string, keyPrefix: string): ReactNode[] {
       case "strike":
         out.push(
           <del key={nodeKey} className="opacity-80">
-            {parseBbCode(inner, nodeKey)}
+            {parseBbCode(inner, nodeKey, onImageClick)}
           </del>
         );
         break;
@@ -226,7 +236,7 @@ function parseBbCode(input: string, keyPrefix: string): ReactNode[] {
             className="mt-3 mb-1.5 text-[15px] font-semibold"
             style={{ color: "var(--text-primary)" }}
           >
-            {parseBbCode(inner.trim(), nodeKey)}
+            {parseBbCode(inner.trim(), nodeKey, onImageClick)}
           </h3>
         );
         break;
@@ -237,7 +247,7 @@ function parseBbCode(input: string, keyPrefix: string): ReactNode[] {
             className="mt-2.5 mb-1 text-[14px] font-semibold"
             style={{ color: "var(--text-primary)" }}
           >
-            {parseBbCode(inner.trim(), nodeKey)}
+            {parseBbCode(inner.trim(), nodeKey, onImageClick)}
           </h4>
         );
         break;
@@ -248,15 +258,15 @@ function parseBbCode(input: string, keyPrefix: string): ReactNode[] {
             className="mt-2 mb-1 text-[13px] font-semibold"
             style={{ color: "var(--text-primary)" }}
           >
-            {parseBbCode(inner.trim(), nodeKey)}
+            {parseBbCode(inner.trim(), nodeKey, onImageClick)}
           </h5>
         );
         break;
       case "list":
-        out.push(renderListItems(inner, false, nodeKey));
+        out.push(renderListItems(inner, false, nodeKey, onImageClick));
         break;
       case "olist":
-        out.push(renderListItems(inner, true, nodeKey));
+        out.push(renderListItems(inner, true, nodeKey, onImageClick));
         break;
       case "quote":
         out.push(
@@ -274,13 +284,13 @@ function parseBbCode(input: string, keyPrefix: string): ReactNode[] {
                 {attr.trim()}
               </div>
             )}
-            {parseBbCode(inner.trim(), nodeKey)}
+            {parseBbCode(inner.trim(), nodeKey, onImageClick)}
           </blockquote>
         );
         break;
       case "spoiler":
         out.push(
-          <SpoilerSpan key={nodeKey}>{parseBbCode(inner, nodeKey)}</SpoilerSpan>
+          <SpoilerSpan key={nodeKey}>{parseBbCode(inner, nodeKey, onImageClick)}</SpoilerSpan>
         );
         break;
       case "url": {
@@ -296,34 +306,55 @@ function parseBbCode(input: string, keyPrefix: string): ReactNode[] {
               className="underline decoration-dotted underline-offset-2 transition-opacity hover:opacity-80"
               style={{ color: "var(--accent-primary)" }}
             >
-              {attr.trim() ? parseBbCode(inner, nodeKey) : safeUrl}
+              {attr.trim() ? parseBbCode(inner, nodeKey, onImageClick) : safeUrl}
             </a>
           );
         } else {
-          out.push(<Fragment key={nodeKey}>{parseBbCode(inner, nodeKey)}</Fragment>);
+          out.push(<Fragment key={nodeKey}>{parseBbCode(inner, nodeKey, onImageClick)}</Fragment>);
         }
         break;
       }
       case "img": {
         const safeImg = isSafeHttpUrl(inner, true);
         if (safeImg) {
-          out.push(
-            <img
-              key={nodeKey}
-              src={safeImg}
-              alt=""
-              loading="lazy"
-              referrerPolicy="no-referrer"
-              className="my-2 max-h-72 max-w-full rounded-lg border object-contain"
-              style={{ borderColor: "var(--border-subtle)" }}
-            />
-          );
+          if (onImageClick) {
+            out.push(
+              <button
+                key={nodeKey}
+                type="button"
+                onClick={() => onImageClick(safeImg)}
+                className="my-2 block max-w-full cursor-zoom-in overflow-hidden rounded-lg border text-left transition-all hover:border-[var(--accent-primary)] hover:shadow-md focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]"
+                style={{ borderColor: "var(--border-subtle)" }}
+                title="点击放大查看图片"
+              >
+                <img
+                  src={safeImg}
+                  alt=""
+                  loading="lazy"
+                  referrerPolicy="no-referrer"
+                  className="block max-h-72 max-w-full object-contain"
+                />
+              </button>
+            );
+          } else {
+            out.push(
+              <img
+                key={nodeKey}
+                src={safeImg}
+                alt=""
+                loading="lazy"
+                referrerPolicy="no-referrer"
+                className="my-2 max-h-72 max-w-full rounded-lg border object-contain"
+                style={{ borderColor: "var(--border-subtle)" }}
+              />
+            );
+          }
         }
         break;
       }
       default:
         // Strip unknown container tags cleanly while preserving inner readable text
-        out.push(<Fragment key={nodeKey}>{parseBbCode(inner, nodeKey)}</Fragment>);
+        out.push(<Fragment key={nodeKey}>{parseBbCode(inner, nodeKey, onImageClick)}</Fragment>);
         break;
     }
   }
@@ -331,7 +362,7 @@ function parseBbCode(input: string, keyPrefix: string): ReactNode[] {
   return out;
 }
 
-export function SteamBbCode({ text }: SteamBbCodeProps) {
-  const rendered = useMemo(() => parseBbCode(text, "bb"), [text]);
+export function SteamBbCode({ text, onImageClick }: SteamBbCodeProps) {
+  const rendered = useMemo(() => parseBbCode(text, "bb", onImageClick), [text, onImageClick]);
   return <div className="space-y-0.5 text-[12.5px] leading-relaxed break-words">{rendered}</div>;
 }

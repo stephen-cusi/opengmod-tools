@@ -151,7 +151,7 @@ export function AddonsPage({
     <div className="space-y-5">
       <PageHeader
         title="插件管理"
-        subtitle="统一管理 addons、content/garrysmod 与 content/workshop/garrysmod，只读检视 GMA 归档与冲突。"
+        subtitle="统一管理 addons、content/garrysmod 与 content/workshop/4000，只读检视 GMA 归档与冲突。"
         actions={
           <button
             type="button"
